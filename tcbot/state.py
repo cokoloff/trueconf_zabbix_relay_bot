@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timedelta
+import ssl
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,6 +26,29 @@ logger = logging.getLogger("bot")
 # ============================================================================
 # СОСТОЯНИЕ
 # ============================================================================
+
+def parse_anchors(value: Any) -> List[str]:
+    """
+    Разбирает строку префиксов-якорей в список.
+
+    Разделители — запятая, точка с запятой, перевод строки. Пустые
+    элементы отбрасываются, регистр не важен (сравнение идёт в нижнем).
+    """
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        raw_items = [str(item) for item in value]
+    else:
+        text = str(value).replace(";", ",").replace("\n", ",")
+        raw_items = text.split(",")
+
+    result: List[str] = []
+    for item in raw_items:
+        cleaned = item.strip()
+        if cleaned and cleaned.lower() not in (x.lower() for x in result):
+            result.append(cleaned)
+    return result
+
 
 class StateManager:
     """Персистентное состояние бота (bot_state.json)."""
@@ -46,6 +70,10 @@ class StateManager:
             # both — и удалить, и отправить
             # notify — только записать в историю
             "incident_mode": "notify",
+            # Префиксы строк-якорей: по ним сопоставляются проблема и
+            # решение, когда тексты начинаются по-разному. Список через
+            # перевод строки или запятую.
+            "incident_anchors": "проблема:,problem:,issue:,fault:",
             "delete_messages_enabled": False,
             "error_delete_threshold_hours": 24,
             "error_history_retention_days": 7,
@@ -53,6 +81,20 @@ class StateManager:
             "max_retries": 3,
             "retry_delay": 1.0,
         })
+
+        # Файл состояния мог быть создан прошлой версией: setdefault не
+        # дополняет уже существующий словарь настроек, поэтому новые
+        # параметры добавляем явно — иначе они «теряются» в GUI.
+        settings = self._state["settings"]
+        if "incident_mode" not in settings:
+            settings["incident_mode"] = "notify"
+        if "incident_anchors" not in settings:
+            settings["incident_anchors"] = "проблема:,problem:,issue:,fault:"
+        if "batch_mode" not in settings:
+            # Как показывать батч Prometheus: сводкой или поштучно.
+            # Не зависит от режима восстановления: удаление сообщений
+            # и вид вывода — разные задачи.
+            settings["batch_mode"] = "summary"
         metadata = self._state.setdefault("metadata", {})
         metadata.setdefault("messages_sent", 0)
         metadata.setdefault("messages_failed", 0)
@@ -163,6 +205,100 @@ class StateManager:
         mode = info.get("incident_mode")
         return str(mode).lower() if mode else None
 
+    def channel_batch_mode(self, name: Optional[str]) -> Optional[str]:
+        """
+        Как показывать батч Prometheus в канале.
+
+        summary — одна сводка со списком алертов;
+        each    — отдельное сообщение на каждый алерт;
+        both    — сводка и отдельные сообщения.
+
+        None — канал не имеет своей настройки, действует глобальная.
+        """
+        if not name:
+            return None
+        info = self.notification_channels.get(name) or {}
+        value = info.get("batch_mode")
+        return str(value).lower() if value else None
+
+    def global_batch_mode(self) -> str:
+        """Вид вывода батча по умолчанию."""
+        value = self.settings.get("batch_mode")
+        return str(value).lower() if value else "summary"
+
+    def effective_batch_mode(self, name: Optional[str]) -> str:
+        """Действующий вид вывода: настройка канала важнее глобальной."""
+        return self.channel_batch_mode(name) or self.global_batch_mode()
+
+    async def set_channel_batch_mode(
+        self, name: str, mode: Optional[str]
+    ) -> bool:
+        """Задаёт вид вывода батча для канала. Пусто — наследовать."""
+        async with self.lock:
+            current = self.notification_channels.get(name)
+            if current is None:
+                return False
+
+            updated = dict(current)
+            value = str(mode or "").strip().lower()
+            if value:
+                updated["batch_mode"] = value
+            else:
+                updated.pop("batch_mode", None)
+            updated["updated_at"] = datetime.now().isoformat()
+            self.notification_channels[name] = updated
+            self._dirty = True
+
+        logger.info(
+            f"✏️ Канал '{name}': вывод батча "
+            f"{value or 'наследует глобальный'}"
+        )
+        return True
+
+    def channel_incident_anchors(self, name: Optional[str]) -> List[str]:
+        """Префиксы-якоря для канала (пустой список — наследовать)."""
+        if not name:
+            return []
+        info = self.notification_channels.get(name) or {}
+        return parse_anchors(info.get("incident_anchors"))
+
+    def global_incident_anchors(self) -> List[str]:
+        """Глобальные префиксы-якоря."""
+        return parse_anchors(self.settings.get("incident_anchors"))
+
+    def effective_incident_anchors(self, name: Optional[str]) -> List[str]:
+        """
+        Действующие якоря для канала.
+
+        Своя настройка канала важнее глобальной; пустая — наследование.
+        """
+        return self.channel_incident_anchors(name) or self.global_incident_anchors()
+
+    async def set_channel_incident_anchors(
+        self, name: str, anchors: Optional[str]
+    ) -> bool:
+        """Задаёт якоря канала. Пустое значение — наследовать глобальные."""
+        async with self.lock:
+            current = self.notification_channels.get(name)
+            if current is None:
+                return False
+
+            updated = dict(current)
+            value = str(anchors or "").strip()
+            if value:
+                updated["incident_anchors"] = value
+            else:
+                updated.pop("incident_anchors", None)
+            updated["updated_at"] = datetime.now().isoformat()
+            self.notification_channels[name] = updated
+            self._dirty = True
+
+        logger.info(
+            f"✏️ Канал '{name}': якоря инцидентов "
+            f"{value or 'наследует глобальные'}"
+        )
+        return True
+
     async def set_channel_incident_mode(
         self, name: str, mode: Optional[str]
     ) -> bool:
@@ -252,7 +388,13 @@ class StateManager:
     def error_history(self) -> dict:
         return self._state["error_history"]
 
-    async def remember_error(self, key: str, message_id: str, channel: Optional[str]) -> None:
+    async def remember_error(
+        self,
+        key: str,
+        message_id: str,
+        channel: Optional[str],
+        mode: Optional[str] = None,
+    ) -> None:
         """
         Запоминает открытый инцидент.
 
@@ -282,6 +424,10 @@ class StateManager:
                 existing["last_seen_at"] = datetime.now().isoformat()
                 if channel:
                     existing["channel"] = channel
+                if mode:
+                    # Режим запоминаем: при решении нужно знать, требовалось
+                    # ли удаление, даже если общий выключатель выключен.
+                    existing["mode"] = mode
                 self._prune_history()
                 self._dirty = True
                 return
@@ -290,6 +436,9 @@ class StateManager:
                 "message_id": message_id,
                 "message_ids": [message_id] if message_id else [],
                 "channel": channel,
+                # Режим на момент открытия: по нему при решении решается,
+                # удалять ли сообщение.
+                "mode": mode,
                 "opened_at": datetime.now().isoformat(),
                 "resolved_at": None,
                 "repeat_count": 1,
@@ -474,7 +623,13 @@ class TokenManager:
                 "password": self.config["password"],
             }
             try:
-                async with aiohttp.ClientSession() as session:
+                # TLS-настройки те же, что у SDK: иначе запрос токена падает
+                # на самоподписанном или корпоративном сертификате, хотя
+                # VERIFY_SSL=false и остальное соединение работает.
+                connector = aiohttp.TCPConnector(
+                    ssl=self._ssl_context()
+                )
+                async with aiohttp.ClientSession(connector=connector) as session:
                     logger.info(f"🔑 Запрос токена для {self.config['username']}…")
                     async with session.post(
                         self.config["token_url"],
@@ -496,10 +651,66 @@ class TokenManager:
 
                         error_text = await response.text()
                         logger.error(f"❌ Ошибка получения токена: {response.status} — {error_text[:200]}")
+                        # Провалили обновление — старый токен больше не годится:
+                        # если бы он работал, обновление не понадобилось бы.
+                        self._invalidate()
                         return None
             except Exception as e:
                 logger.error(f"❌ Ошибка запроса токена: {e}")
+                self._invalidate()
                 return None
+
+    def _invalidate(self) -> None:
+        """
+        Сбрасывает кэш токена после неудачного обновления.
+
+        Без этого принудительное обновление, завершившееся ошибкой,
+        оставляло в памяти прежний токен. Следующий get_token() видел
+        «срок годности в порядке» и снова отдавал его — бот бесконечно
+        повторял одну и ту же ошибку авторизации, пока файл bot_token.json
+        не удаляли вручную.
+        """
+        self.token = None
+        self.expires_at = None
+        try:
+            if self.token_file.exists():
+                self.token_file.unlink()
+                logger.warning(
+                    "🗑️ Кэш токена сброшен — при следующем запросе "
+                    "будет получен новый"
+                )
+        except Exception as exc:
+            logger.warning(f"⚠️ Не удалось удалить файл токена: {exc}")
+
+    def _ssl_context(self):
+        """
+        SSL-контекст для запроса токена — по настройке VERIFY_SSL.
+
+        false — без проверки; true — системное хранилище; путь — свой
+        CA-бандл. Настройка общая с SDK, чтобы поведение не расходилось.
+        """
+        value = self.config.get("verify_ssl", True)
+
+        # Настройка может прийти строкой из .env
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in ("false", "0", "no", "off"):
+                value = False
+            elif lowered in ("true", "1", "yes", "on", ""):
+                value = True
+            elif Path(value).expanduser().is_file():
+                value = str(Path(value).expanduser())
+
+        if value is False:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            return context
+
+        if isinstance(value, str):
+            return ssl.create_default_context(cafile=value)
+
+        return ssl.create_default_context()
 
     def start_auto_refresh(self, interval: int = 3600) -> None:
         async def monitor_loop():

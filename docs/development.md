@@ -27,7 +27,34 @@ python scripts/test_sso.py             # авторизация панели
 python scripts/test_outbox.py          # очередь недоставленных
 python scripts/test_diagnostics.py     # данные из SDK для панели
 python scripts/test_metrics.py         # история метрик и календарь
+python scripts/test_service.py         # перезапуск службы и логи
+python scripts/test_backup.py          # резервные копии
+python scripts/test_incidents.py       # режимы инцидентов и якоря
+python scripts/test_debug.py           # режим подробного журнала
 python scripts/test_smoke.py           # сквозная проверка приложения
+```
+
+### Локальная проверка без риска
+
+Боевые файлы (`bot_state.json`, `bot_delivered.json`, `bot_metrics.json`)
+трогать при проверках нельзя: тестовые уведомления уйдут в рабочие чаты,
+а реестр доставки забьётся мусором.
+
+Для этого есть `scripts/run_local_test.sh` — он подставляет **все** пути
+к файлам состояния на копии в `.testdata/` и запускает бота на отдельном
+порту:
+
+```bash
+bash scripts/run_local_test.sh          # порт 18080
+bash scripts/run_local_test.sh 18081    # свой порт
+```
+
+Каталог `.testdata/` добавлен в `.gitignore`.
+
+Для тестов выбирайте канал **`default`** — он не задействован в боевой
+рассылке.
+
+```bash
 ```
 
 Каждый скрипт печатает список проверок и завершается кодом 1 при ошибке.

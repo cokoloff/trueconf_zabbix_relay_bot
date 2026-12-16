@@ -1002,6 +1002,54 @@ code {
 .cs-badge.problem { background: var(--err-bg); color: var(--err); }
 .cs-badge.resolved { background: var(--ok-bg); color: var(--ok); }
 
+/* ---------------- Редактор .env ---------------- */
+.env-section {
+  margin-bottom: 16px;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.env-section-name {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px;
+  background: var(--thead-bg); color: var(--thead-text);
+  font-size: 12px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .03em;
+}
+.env-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 340px) minmax(0, 1fr);
+  gap: 12px; align-items: center;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-row);
+}
+.env-row:hover { background: var(--bg-tile); }
+.env-row.is-changed { background: var(--warn-bg); }
+.env-row.is-changed .env-key { color: var(--warn); font-weight: 600; }
+.env-key {
+  font-size: 12px; color: var(--text-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.env-field { min-width: 0; }
+.env-field input, .env-field select {
+  width: 100%; padding: 5px 8px; font-size: 12.5px;
+  border: 1px solid var(--border-light); border-radius: 5px;
+  background: var(--bg-card); color: var(--text-main);
+}
+.env-field input:focus, .env-field select:focus {
+  outline: none; border-color: var(--aq-primary);
+  box-shadow: 0 0 0 2px rgba(31, 78, 140, .15);
+}
+.env-field input.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+.env-desc {
+  margin-top: 3px; font-size: 11px; line-height: 1.35;
+  color: var(--text-dim);
+}
+.env-row.is-changed .env-desc { color: var(--text-muted); }
+@media (max-width: 720px) {
+  .env-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+}
+
 /* ---------------- Диагностика ---------------- */
 .diag-grid {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1058,6 +1106,22 @@ code {
 .login-divider::before, .login-divider::after {
   content: ""; flex: 1; height: 1px; background: var(--border-light);
 }
+/* Вкладки памятки на странице входа */
+.tabs-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.tab-btn {
+  padding: 6px 12px; font-size: 12.5px; cursor: pointer;
+  border: 1px solid var(--border-light); border-radius: 6px;
+  background: var(--bg-card); color: var(--text-muted);
+  transition: background .15s, color .15s, border-color .15s;
+}
+.tab-btn:hover { background: var(--bg-tile); color: var(--text-main); }
+.tab-btn.active {
+  background: var(--aq-primary); border-color: var(--aq-primary);
+  color: #fff; font-weight: 600;
+}
+.api-tab pre { margin: 0; }
+.api-tab h3 { color: var(--text-main); }
+
 .login-hint { color: var(--text-dim); font-size: 12px; margin-top: 16px; line-height: 1.5; }
 .btn-link { text-decoration: none; display: inline-flex; }
 .btn-link:hover { text-decoration: none; }

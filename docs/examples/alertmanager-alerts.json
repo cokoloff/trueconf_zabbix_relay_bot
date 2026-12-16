@@ -1,0 +1,26 @@
+{
+  "receiver": "webhook",
+  "status": "firing",
+  "externalURL": "http://alertmanager.example.com:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"DiskFull\"}",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "DiskFull",
+        "instance": "srv-01",
+        "severity": "critical",
+        "job": "node"
+      },
+      "annotations": {
+        "summary": "Диск заполнен на 95%",
+        "runbook_url": "https://wiki.example.com/runbook/disk"
+      },
+      "startsAt": "2026-12-16T11:30:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus.example.com:9090/graph?g0.expr=disk_free",
+      "fingerprint": "am-disk-01"
+    }
+  ]
+}

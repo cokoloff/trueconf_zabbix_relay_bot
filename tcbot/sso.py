@@ -221,7 +221,7 @@ class KeycloakSSO:
                 return self._discovery
             url = f"{self._realm_base}/.well-known/openid-configuration"
             try:
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self._ssl_arg())) as session:
                     async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                         resp.raise_for_status()
                         self._discovery = await resp.json()
@@ -237,7 +237,7 @@ class KeycloakSSO:
         payload = dict(data)
         if self.client_secret:
             payload["client_secret"] = self.client_secret
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self._ssl_arg())) as session:
             async with session.post(
                 endpoint,
                 data=payload,
@@ -255,7 +255,7 @@ class KeycloakSSO:
         if self._jwks is not None and not force and time.time() - self._jwks_at < 3600:
             return self._jwks
         conf = await self.discovery()
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self._ssl_arg())) as session:
             async with session.get(
                 conf["jwks_uri"], timeout=aiohttp.ClientTimeout(total=15)
             ) as resp:
@@ -383,7 +383,7 @@ class KeycloakSSO:
         }
         url = f"{endpoint}?{urlencode(params)}"
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self._ssl_arg())) as session:
                 async with session.get(
                     url,
                     timeout=aiohttp.ClientTimeout(total=10),
@@ -468,7 +468,7 @@ class KeycloakSSO:
         if not endpoint:
             return {}
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self._ssl_arg())) as session:
                 async with session.get(
                     endpoint,
                     headers={"Authorization": f"Bearer {access_token}"},

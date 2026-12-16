@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -42,6 +43,11 @@ from tcbot.auth import AuthManager
 from tcbot.localadmin import LocalAdminStore
 from tcbot.logging_setup import get_channel_logger, setup_logging
 from tcbot.backup import BackupManager
+from tcbot.envfile import describe as describe_env, read_env, write_env
+from tcbot.prombatch import (
+    alert_text, group_summary, is_batch as is_prom_batch,
+    parse_batch as parse_prom_batch,
+)
 from tcbot.markup import MessageBuilder, plain_text, safe_text
 from tcbot.metrics import MetricsStore
 from tcbot.outbox import Outbox
@@ -75,6 +81,10 @@ TOKEN_CONFIG = {
     "password": cfg("TRUECONF_PASSWORD", ""),
     "server": cfg("TRUECONF_SERVER", "trueconf.example.com"),
     "token_file": cfg("TOKEN_FILE", "bot_token.json"),
+    # Проверка TLS для запроса токена. Читаем здесь же: VERIFY_SSL
+    # объявляется ниже, а запрос токена должен уважать ту же настройку,
+    # что и SDK — иначе падает на корпоративном CA при VERIFY_SSL=false.
+    "verify_ssl": cfg("VERIFY_SSL", True),
 }
 
 server_host = cfg("TRUECONF_SERVER", "trueconf.example.com")
@@ -105,6 +115,10 @@ METRICS_SAVE_INTERVAL = int(cfg("METRICS_SAVE_INTERVAL", 300))
 
 # Режимы реакции на восстановление инцидента
 INCIDENT_MODES = ("notify", "delete", "resolve", "both")
+
+# Как показывать батч Prometheus: сводкой, поштучно или и так, и так.
+# Не связано с режимом восстановления — это отдельная задача.
+BATCH_MODES = ("summary", "each", "both")
 
 # Резервное копирование состояния
 BACKUP_ENABLED = bool(cfg("BACKUP_ENABLED", True))
@@ -179,10 +193,16 @@ _backup_task: Optional[asyncio.Task] = None
 # ЛОГИРОВАНИЕ
 # ============================================================================
 
+# DEBUG включается через DEBUG_MODE=true или LOG_LEVEL=DEBUG.
+# В этом режиме пишутся подробности разбора вебхуков и решений по режимам.
+DEBUG_MODE = bool(cfg("DEBUG_MODE", False)) or str(LOG_LEVEL).upper() == "DEBUG"
+DEBUG_MAX_BYTES_MB = int(cfg("DEBUG_MAX_BYTES_MB", 50))
+
 logger = setup_logging(
     log_dir=LOG_DIR,
-    level=LOG_LEVEL,
+    level="DEBUG" if DEBUG_MODE else LOG_LEVEL,
     sdk_debug=WEBSOCKET_DEBUG,
+    max_bytes=DEBUG_MAX_BYTES_MB * 1024 * 1024,
 )
 chat_log = get_channel_logger("chat")
 delete_log = get_channel_logger("delete")
@@ -1207,12 +1227,110 @@ _STATUS_MARK_PREFIXES = (
     "проблема", "решено", "resolved", "problem", "firing", "recovery", "ok",
 )
 
+# Иконки канала определяются диапазонами Unicode (см. _ICON_RANGES ниже):
+# ручной список всегда оказывался неполным.
+
+
+# Универсальное правило: в ключ инцидента идёт только ТЕКСТ.
+# Всё, что стоит перед первой буквой или цифрой — иконки, эмодзи,
+# стрелки, рамки, разделители — считается оформлением и игнорируется.
+#
+# Перечислять иконки списком или диапазонами ненадёжно: набор пополняется,
+# и любая неучтённая иконка ломала сопоставление проблемы с решением.
+# «Буква или цифра» — устойчивый признак начала содержательного текста.
+
+
+# Символы, которые формально «буква» (isalnum=True), но по смыслу —
+# иконки: ℹ (U+2139), ™, ℃, № и подобные буквоподобные пиктограммы.
+# Без этого исключения «ℹ️ ❌ Проблема X» не очищалось.
+_LETTERLIKE_ICONS = frozenset(
+    "ℹⓘⓕⓜⓝⓟⓠⓡⓢⓣⓤⓥⓦⓧⓨⓩ"
+    "™℃℉№℠℡ΩÅµ"
+)
+
+
+def _is_text_char(char: str) -> bool:
+    """
+    Символ — это текст (буква или цифра), а не оформление.
+
+    isalnum() покрывает любые алфавиты (кириллица, латиница, цифры), но
+    некоторые пиктограммы формально считаются буквами: ℹ, ™, ℃, №.
+    Их исключаем отдельно — иначе иконка info не снималась.
+    """
+    if not char:
+        return False
+    if char in _LETTERLIKE_ICONS:
+        return False
+    return char.isalnum()
+
+
+def _is_icon_char(char: str) -> bool:
+    """Символ относится к оформлению (иконка, эмодзи, рамка, разделитель)."""
+    return bool(char) and not char.isalnum()
+
+
+# Метки статуса: это НЕ иконки канала. Если сообщение начинается с «❌»
+# или «✅», иконку канала всё равно нужно добавить.
+_STATUS_MARK_CHARS = frozenset("❌✅🔥💀⚠🆘✔✖⛔🚫")
+
+# Слова-статусы, с которых начинается текст. Если уведомление начинается
+# с них, значит иконки канала ещё нет — её нужно добавить.
+_STATUS_MARK_WORDS = (
+    "проблема", "решено", "восстановлен", "восстановлено",
+    "problem", "resolved", "recovery", "firing", "alert",
+)
+
+
+def _starts_with_channel_icon(text: str) -> bool:
+    """
+    Начинается ли текст с иконки КАНАЛА.
+
+    Иконка канала — это НЕ:
+      * метка статуса в любом виде: «❌», «Проблема», «✅», «Решено»;
+      * сам текст (буква или цифра).
+    Всё остальное перед текстом считается иконкой канала, и повторно
+    её добавлять не нужно.
+    """
+    value = str(text or "").lstrip()
+    if not value:
+        return False
+
+    first = value[0]
+    if _is_text_char(first):
+        # Текст начинается сразу — иконки нет. Но «Проблема …» и
+        # «Решено …» тоже начинаются с буквы: это метки статуса,
+        # а не иконка канала.
+        return False
+
+    # Символ метки статуса — тоже не иконка канала
+    if first in _STATUS_MARK_CHARS:
+        return False
+
+    return True
+
+def _strip_leading_icons(text: str) -> str:
+    """
+    Снимает всё оформление перед первым содержательным символом.
+
+    Работает до первой буквы или цифры: иконки, эмодзи, стрелки, рамки,
+    скобки, разделители — всё это отбрасывается. Не нужно знать, какая
+    именно иконка придёт: критерий — «пока не начался текст».
+    """
+    value = str(text or "").lstrip()
+
+    # Пропускаем всё, что не буква и не цифра
+    while value and not _is_text_char(value[0]):
+        value = value[1:]
+
+    return value.strip()
+
 
 def _strip_status_marks(text: str) -> str:
     """
-    Убирает из темы признаки статуса, чтобы PROBLEM и RESOLVED дали один ключ.
+    Убирает из темы иконки и признаки статуса, чтобы PROBLEM и RESOLVED
+    дали один ключ.
 
-    «❌ Проблема GRE-R201-FW-FI» и «✅ Решено GRE-R201-FW-FI»
+    «📢 ❌ Проблема GRE-R201-FW-FI» и «📢 ✅ Решено GRE-R201-FW-FI»
     превращаются в «GRE-R201-FW-FI» — тогда инцидент находится по обоим.
     """
     value = str(text or "").strip()
@@ -1222,17 +1340,107 @@ def _strip_status_marks(text: str) -> str:
     changed = True
     while changed:
         changed = False
+
+        # Сначала снимаем ведущие иконки — они маскируют метку статуса
+        without_icons = _strip_leading_icons(value)
+        if without_icons != value:
+            value = without_icons
+            changed = True
+            continue
+
         lowered = value.lower()
         for prefix in _STATUS_MARK_PREFIXES:
             if lowered.startswith(prefix):
-                value = value[len(prefix):].lstrip(" :-—–\t")
+                value = value[len(prefix):].lstrip(" :-—–\t\u00a0")
                 changed = True
                 break
     return value.strip()
 
 
-def parse_alert(data: Dict[str, Any], query_channel: Optional[str]) -> Dict[str, Any]:
-    """Извлекает из тела вебхука канал, статус, ключ инцидента и текст."""
+# Строки, которых не должно быть в ключе инцидента: время, длительность,
+# номер события — всё, что меняется при повторном уведомлении.
+_VOLATILE_LINE_MARKERS = (
+    "оперативные данные", "строгость", "решена через", "проблема решена через",
+    "время возникновения", "время восстановления", "длительность",
+)
+
+
+# Строки-«якоря»: одинаковы у проблемы и решения даже когда текст сообщений
+# различается (например, уведомления об услугах: «Проблема с услугой X» и
+# «Услуга X восстановлена», но строка «Проблема: …» общая).
+# Только строки, которые присутствуют и в проблеме, и в решении.
+# «Услуга: 1C WMS» есть лишь у проблемы — якорем быть не может.
+_ANCHOR_LINE_PREFIXES = ("проблема:", "problem:")
+
+
+def _incident_anchor(
+    text: str, prefixes: Optional[List[str]] = None
+) -> str:
+    """
+    Ищет строку-якорь, одинаковую у проблемы и её решения.
+
+    Нужна для уведомлений, где тексты проблемы и решения начинаются
+    по-разному: «Проблема с услугой "1C WMS"…» и «Услуга восстановлена»,
+    но общая строка «Проблема: Status of service … changed to High» есть
+    в обоих.
+
+    prefixes — префиксы из настроек (глобальных или канала). По умолчанию
+    русские и английские варианты.
+    """
+    active = list(prefixes) if prefixes else list(_ANCHOR_LINE_PREFIXES)
+
+    for line in str(text or "").splitlines():
+        # Проверяем ДО очистки: _strip_status_marks снимает слово
+        # «Проблема» в начале и уничтожил бы сам якорь.
+        stripped_line = line.strip()
+        lowered_raw = stripped_line.lower()
+        for prefix in active:
+            prefix_lower = str(prefix).lower()
+            if prefix_lower and lowered_raw.startswith(prefix_lower):
+                # Возвращаем текст после префикса — так у проблемы и решения
+                # остаётся одинаковая содержательная часть.
+                return stripped_line[len(prefix):].strip()
+    return ""
+
+
+def _incident_text_key(text: str, lines: int = 2) -> str:
+    """
+    Ключевая часть уведомления для хэша инцидента.
+
+    Берём первые `lines` содержательных строк без иконок и меток статуса —
+    этого хватает, чтобы отличить один триггер от другого, но не захватить
+    изменчивые данные. У Zabbix ниже идут «Строгость», «Оперативные данные»
+    и «Решена через 1h 0m 0s в 17:01:33» — они меняются от уведомления к
+    уведомлению и ломали сопоставление проблемы с решением.
+    """
+    raw_lines = str(text or "").splitlines()
+    collected: List[str] = []
+
+    for line in raw_lines:
+        cleaned = _strip_status_marks(line).strip()
+        if not cleaned:
+            continue
+        lowered = cleaned.lower()
+        if any(marker in lowered for marker in _VOLATILE_LINE_MARKERS):
+            continue
+        collected.append(cleaned)
+        if len(collected) >= lines:
+            break
+
+    return "\n".join(collected)
+
+
+def parse_alert(
+    data: Dict[str, Any],
+    query_channel: Optional[str],
+    anchor_prefixes: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Извлекает из тела вебхука канал, статус, ключ инцидента и текст.
+
+    anchor_prefixes — префиксы строк-якорей из настроек. Позволяют
+    сопоставить проблему и решение там, где тексты начинаются по-разному.
+    """
     subject = _first(data, "subject", "Subject", "SUBJECT", "trigger", "Trigger", "title", "Title") or ""
     message = _first(data, "message", "Message", "MESSAGE", "text", "Text")
 
@@ -1285,15 +1493,32 @@ def parse_alert(data: Dict[str, Any], query_channel: Optional[str]) -> Dict[str,
     # Тема без признака статуса: «❌ Проблема X» и «✅ Решено X» → «X»
     base_subject = _strip_status_marks(subject or "")
 
+    # Канал входит в ключ: один и тот же триггер может уходить в несколько
+    # каналов, и у каждого своё сообщение в своём чате. Без канала в ключе
+    # запись инцидента перезаписывалась, и при решении удалялось сообщение
+    # только одного канала — остальные оставались висеть.
+    key_channel = str(channel or "").strip().lower()
+
     if trigger_id:
-        key_source = f"trigger|{trigger_id}"
+        key_source = f"trigger|{key_channel}|{trigger_id}"
     elif trigger_name:
-        key_source = f"name|{trigger_name}"
+        key_source = f"name|{key_channel}|{trigger_name}"
     elif base_subject:
-        key_source = f"subject|{host}|{base_subject}"
+        key_source = f"subject|{key_channel}|{host}|{base_subject}"
     else:
-        # Последний вариант: первые строки текста без признаков статуса
-        key_source = f"text|{host}|{_strip_status_marks(message or '')[:200]}"
+        # Сначала пробуем строку-якорь: у уведомлений об услугах тексты
+        # проблемы и решения начинаются по-разному, но общая строка есть.
+        anchor = _incident_anchor(message, anchor_prefixes)
+
+        if anchor:
+            key_source = f"anchor|{key_channel}|{host}|{anchor[:200]}"
+        else:
+            # Первые две содержательные строки: имени триггера и описания
+            # достаточно, чтобы отличить инциденты, а изменчивые строки
+            # («Строгость», «Оперативные данные», «Решена через…») отсекаются.
+            key_source = (
+            f"text|{key_channel}|{host}|{_incident_text_key(message, 2)[:300]}"
+        )
 
     incident_key = hashlib.sha1(key_source.encode("utf-8", "ignore")).hexdigest()[:24]
 
@@ -1328,7 +1553,27 @@ async def handle_webhook(request: web.Request) -> web.Response:
             raise ValueError("тело запроса должно быть объектом JSON")
 
         query_channel = request.query.get("channel") or request.query.get("Channel")
-        alert = parse_alert(data, query_channel)
+
+        # Якоря для сопоставления проблемы и решения: свои у канала,
+        # иначе глобальные. Нужны уже при разборе — ключ строится здесь.
+        anchors = (
+            state_manager.channel_incident_anchors(query_channel)
+            or state_manager.global_incident_anchors()
+        )
+        alert = parse_alert(data, query_channel, anchors)
+
+        if DEBUG_MODE:
+            webhook_log.debug(
+                f"🔍 DEBUG разбор: канал={alert.get('channel')!r} "
+                f"статус={alert.get('status')!r} строгость={alert.get('severity')!r} "
+                f"ключ={alert.get('incident_key')} "
+                f"тема={ (alert.get('subject') or '')[:60]!r}"
+            )
+            if anchors:
+                webhook_log.debug(
+                    f"🔍 DEBUG якоря: {anchors} | найден якорь: "
+                    f"{_incident_anchor(str(alert.get('final_message') or ''), anchors)!r}"
+                )
 
         if not alert["final_message"]:
             webhook_log.warning("⚠️ Отклонён: отсутствует поле message")
@@ -1354,11 +1599,78 @@ async def handle_webhook(request: web.Request) -> web.Response:
         icon = get_channel_icon(channel) if channel else ""
         body_lines = [line for line in str(alert["final_message"]).split("\n")]
         body_html = "<br>".join(safe_text(line) for line in body_lines)
-        text = f"{icon} {body_html}" if icon else body_html
+
+        # Не дублируем иконку: Zabbix иногда присылает сообщение уже с ней.
+        # Проверяем по диапазонам Unicode, а не по списку конкретных иконок —
+        # иначе редкая иконка (ℹ️, 💿, 🗄️) проскочит и появится дубль.
+        first_line = body_lines[0].strip() if body_lines else ""
+        already_has_icon = _starts_with_channel_icon(first_line)
+        text = (
+            f"{icon} {body_html}"
+            if icon and not already_has_icon
+            else body_html
+        )
 
         webhook_log.info(f"   Статус: {alert['status'] or '—'}")
         webhook_log.info(f"   Триггер: {(alert['subject'] or alert['final_message'])[:120]}")
         webhook_log.info(f"   📢 Канал: '{channel}'")
+
+        # Решение по инциденту принимаем ДО отправки: в режиме «удалить»
+        # сообщение о восстановлении в чат не нужно — бот удалит сообщение
+        # о проблеме, а не добавит ещё одно.
+        incident_status = (alert.get("status") or "").upper()
+        is_resolution = incident_status in {"RESOLVED", "OK", "RECOVERY", "RESOLVE"}
+
+        channel_mode = state_manager.channel_incident_mode(channel)
+        global_mode = str(
+            state_manager.settings.get("incident_mode", "notify") or "notify"
+        ).lower()
+        effective_mode = channel_mode or global_mode
+        # Решение пересылаем как обычное уведомление ТОЛЬКО в режиме
+        # «ничего»: это прежнее поведение — бот просто ретранслирует всё
+        # подряд. В остальных режимах сообщение о решении формирует сам бот:
+        #   delete  — удаляет сообщение о проблеме, нового не шлёт
+        #   resolve — шлёт своё «✅ Восстановлено»
+        #   both    — удаляет и шлёт своё
+        # Иначе в режиме «удалить» сообщение о решении всё равно появлялось бы.
+        skip_delivery = is_resolution and effective_mode in {"delete", "resolve", "both"}
+
+        if DEBUG_MODE:
+            webhook_log.debug(
+                f"🔍 DEBUG режим: канал={channel!r} "
+                f"свой={channel_mode!r} глобальный={global_mode!r} "
+                f"действует={effective_mode!r} | "
+                f"это решение={is_resolution} пропуск отправки={skip_delivery}"
+            )
+
+        if skip_delivery:
+            webhook_log.info(
+                f"   ↪️ Решение не отправляется в чат (режим: {effective_mode})"
+            )
+            try:
+                await _track_incident(alert, target_chat_id, channel, None)
+            except Exception as exc:
+                error_log.error(
+                    f"❌ Не удалось обработать решение инцидента: {exc}",
+                    exc_info=exc,
+                )
+            if metrics is not None:
+                try:
+                    metrics.record_delivery(
+                        channel=channel,
+                        status=alert.get("status"),
+                        latency=0.0,
+                        success=True,
+                        severity=alert.get("severity"),
+                    )
+                except Exception:
+                    pass
+            return web.json_response({
+                "status": "ok",
+                "channel": channel,
+                "mode": effective_mode,
+                "note": "решение обработано без отправки в чат",
+            })
 
         ok, error, message_id = await deliver_message(target_chat_id, text, channel)
         elapsed = time.perf_counter() - started
@@ -1473,6 +1785,228 @@ async def handle_webhook(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=500)
 
 
+async def _read_json_body(request: web.Request) -> Any:
+    """
+    Читает тело запроса как JSON, терпимо к BOM.
+
+    PowerShell (Set-Content, Out-File) и часть Windows-редакторов пишут
+    UTF-8 с BOM. Стандартный разбор на таком теле падает с
+    «Unexpected UTF-8 BOM», хотя для отправителя это обычный JSON.
+    """
+    raw = await request.read()
+    if not raw:
+        return {}
+
+    # Снимаем BOM, если он есть
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return {}
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # Отправитель мог прислать форму вместо JSON
+        try:
+            from urllib.parse import parse_qsl
+
+            return dict(parse_qsl(text))
+        except Exception:
+            raise
+
+
+async def handle_webhook_v2(request: web.Request) -> web.Response:
+    """
+    Приём батча алертов Prometheus (Alertmanager, vmalert, VictoriaMetrics).
+
+    Отличие от /webhook: отправитель группирует алерты, чтобы не спамить,
+    и присылает массив alerts. Каждый алерт обрабатывается отдельно:
+    у них разные статусы, хосты и строгость, а решение приходит отдельным
+    элементом массива.
+
+    Формат вывода зависит от режима канала («что делать при восстановлении»):
+
+        notify  — сводка одним сообщением (по умолчанию)
+        resolve — сводка + отдельные сообщения по каждому алерту
+        delete  — только отдельные сообщения, чтобы их можно было удалить
+        both    — сводка + отдельные сообщения
+
+    Старый /webhook продолжает работать как раньше и не затрагивается.
+    """
+    started = time.perf_counter()
+    webhook_log.info(f"📩 Получен батч-вебхук от {request.remote or '—'}")
+
+    try:
+        data = await _read_json_body(request)
+
+        # Объект — Alertmanager и vmalert; массив — формат Grafana
+        if not isinstance(data, (dict, list)):
+            return web.json_response(
+                {"error": "тело запроса должно быть объектом или массивом JSON"},
+                status=400,
+            )
+
+        alerts = parse_prom_batch(data)
+        if not alerts:
+            return web.json_response(
+                {"error": "в запросе нет массива alerts"}, status=400
+            )
+
+        query_channel = request.query.get("channel") or request.query.get("Channel")
+        if isinstance(data, dict):
+            channel = query_channel or str(data.get("channel") or "") or None
+        else:
+            # Массив Grafana: канал только из query
+            channel = query_channel
+
+        target_chat_id: Optional[str]
+        if channel:
+            target_chat_id = state_manager.get_channel_chat_id(channel)
+            if not target_chat_id:
+                webhook_log.warning(f"⚠️ Канал '{channel}' не найден")
+                return web.json_response(
+                    {"error": f"Channel '{channel}' not found"}, status=404
+                )
+        elif state_manager.default_chat:
+            target_chat_id = state_manager.default_chat
+            channel = "default"
+        else:
+            return web.json_response({"error": "No target channel"}, status=400)
+
+        # Режим канала решает, нужна сводка и нужны ли отдельные сообщения
+        channel_mode = state_manager.channel_incident_mode(channel)
+        global_mode = str(
+            state_manager.settings.get("incident_mode", "notify") or "notify"
+        ).lower()
+        mode = channel_mode or global_mode
+
+        # Вид вывода — отдельная настройка канала (batch_mode), а не режим
+        # восстановления: удалять сообщения можно и при выводе сводкой.
+        # Раньше в режиме «удалить» сводка не отправлялась, и канал с
+        # группировкой получал только отдельные сообщения.
+        output_mode = state_manager.effective_batch_mode(channel)
+
+        want_summary = output_mode in ("summary", "both")
+        want_each = output_mode in ("each", "both")
+        if not want_summary and not want_each:
+            # Незнакомое значение — показываем сводку, это безопаснее
+            want_summary = True
+
+        if DEBUG_MODE:
+            webhook_log.debug(
+                f"🔍 DEBUG батч: канал={channel!r} алертов={len(alerts)} "
+                f"режим={mode!r} сводка={want_summary} поштучно={want_each}"
+            )
+            for item in alerts:
+                webhook_log.debug(
+                    f"🔍 DEBUG алерт: статус={item.status!r} "
+                    f"строгость={item.severity!r} ключ={item.fingerprint!r} "
+                    f"заголовок={item.title!r}"
+                )
+
+        icon = get_channel_icon(channel) if channel else ""
+        summary_id: Optional[str] = None
+        posted = 0
+        failed = 0
+        skipped = 0
+
+        # Сводка одним сообщением.
+        # Не отправляем, если в батче ТОЛЬКО решения: при восстановлении
+        # сводка «✅ Решено …» дублирует работу режима канала (удаление
+        # сообщения или «Восстановлено»). Grafana с включённым
+        # «Disable resolved message» вообще не присылает resolved — тогда
+        # сводки не будет вовсе, и это правильно.
+        only_resolved = all(item.status == "RESOLVED" for item in alerts)
+
+        if want_summary and only_resolved:
+            webhook_log.info(
+                f"↪️ Сводка не отправляется: все {len(alerts)} алертов решены"
+            )
+
+        if want_summary and not only_resolved:
+            limit = message_max_length()
+            # Заголовок с именем канала: «Сводка ai». Так видно, к какому
+            # потоку относится сводка, если в один чат идут несколько.
+            summary_text = group_summary(alerts, limit=limit, channel=channel)
+            body = f"{icon} {summary_text}".strip() if icon else summary_text
+            ok, _error, summary_id = await deliver_message(
+                target_chat_id, body, channel
+            )
+            if ok:
+                posted += 1
+            else:
+                failed += 1
+                webhook_log.warning(f"⚠️ Не удалось отправить сводку: {_error}")
+
+        # Отдельные сообщения по каждому алерту
+        if want_each:
+            for item in alerts:
+                text = f"{icon} {alert_text(item)}".strip() if icon else alert_text(item)
+
+                # Для решения сначала ищем запись о проблеме: возможно,
+                # сообщение нужно удалить, а не отправлять новое.
+                incident = {
+                    "status": item.status,
+                    "incident_key": item.fingerprint,
+                    "subject": item.title,
+                    "final_message": item.body or item.title,
+                    "severity": item.severity,
+                    "channel": channel,
+                }
+
+                if item.status == "RESOLVED" and mode in ("delete", "resolve", "both"):
+                    try:
+                        await _track_incident(
+                            incident, target_chat_id, channel, None
+                        )
+                        skipped += 1
+                        continue
+                    except Exception as exc:
+                        error_log.error(
+                            f"❌ Не удалось обработать решение {item.title}: {exc}",
+                            exc_info=exc,
+                        )
+
+                ok, error, message_id = await deliver_message(
+                    target_chat_id, text, channel
+                )
+                if not ok:
+                    failed += 1
+                    webhook_log.warning(
+                        f"⚠️ Не доставлено {item.title}: {error}"
+                    )
+                    continue
+
+                posted += 1
+                try:
+                    await _track_incident(
+                        incident, target_chat_id, channel, message_id
+                    )
+                except Exception as exc:
+                    error_log.error(
+                        f"❌ Не удалось обновить историю {item.title}: {exc}",
+                        exc_info=exc,
+                    )
+
+        elapsed = time.perf_counter() - started
+        return web.json_response({
+            "status": "ok",
+            "channel": channel,
+            "alerts": len(alerts),
+            "posted": posted,
+            "skipped": skipped,
+            "failed": failed,
+            "mode": mode,
+            "elapsed_ms": round(elapsed * 1000),
+        })
+
+    except Exception as exc:
+        error_log.error(f"❌ Ошибка обработки батча: {exc}", exc_info=exc)
+        return web.json_response({"error": str(exc)}, status=500)
+
+
 async def _track_incident(
     alert: Dict[str, Any],
     chat_id: str,
@@ -1500,15 +2034,24 @@ async def _track_incident(
 
     settings = state_manager.settings
     global_mode = str(settings.get("incident_mode", "notify") or "notify").lower()
+    channel_mode = state_manager.channel_incident_mode(channel)
+
+    if DEBUG_MODE:
+        history_log.debug(
+            f"🔍 DEBUG инцидент: ключ={key} статус={status!r} "
+            f"канал={channel!r} режим канала={channel_mode!r} "
+            f"глобальный={global_mode!r} message_id={shorten(message_id or '')}"
+        )
 
     # Режим канала важнее глобального: у одного канала можно удалять
     # сообщения, у другого — присылать «восстановлено».
-    channel_mode = state_manager.channel_incident_mode(channel)
     mode = channel_mode or global_mode
 
     if is_problem:
         history_log.info(f"🆘 Ошибка сохранена: {key}")
-        await state_manager.remember_error(key, message_id or "", channel)
+        await state_manager.remember_error(
+            key, message_id or "", channel, mode=mode
+        )
 
         # Сохраняем сразу: иначе при аварийной остановке (kill -9, OOM)
         # запись об инциденте потеряется вместе с message_id, и удалить
@@ -1574,7 +2117,12 @@ async def _delete_incident_message(
     Принимает список: Zabbix повторяет PROBLEM, и в чате накапливается
     несколько сообщений об одной проблеме — удалять нужно все.
     """
-    if not settings.get("delete_messages_enabled", False):
+    # Выключатель удаления — общая страховка от случайного стирания.
+    # Но если канал или глобальный режим явно требует удаления, значит
+    # согласие уже дано: иначе пользователь выбирает «удалить» в канале
+    # и не понимает, почему сообщения остаются.
+    explicitly_requested = str(record.get("mode") or "").lower() in ("delete", "both")
+    if not settings.get("delete_messages_enabled", False) and not explicitly_requested:
         history_log.info(
             f"ℹ️ Ошибка {key}: удаление выключено в настройках — сообщения оставлены"
         )
@@ -1611,6 +2159,12 @@ async def _delete_incident_message(
             f"🧹 Ошибка {key}: повторных сообщений {len(message_ids)} — удаляю все"
         )
 
+    if DEBUG_MODE:
+        history_log.debug(
+            f"🔍 DEBUG удаление: ключ={key} сообщений={len(message_ids)} "
+            f"возраст={age_hours:.2f}ч порог={threshold}ч ids={message_ids}"
+        )
+
     deleted_any = False
     for mid in message_ids:
         delete_log.info(f"🗑️ Запрос на удаление {shorten(mid)} (ключ: {key[:32]})")
@@ -1635,7 +2189,16 @@ async def _send_resolution_message(
     channel: Optional[str],
 ) -> None:
     """Отправляет сообщение о восстановлении в тот же чат."""
-    subject = _strip_status_marks(alert.get("subject") or "") or "Инцидент"
+    # Название берём из темы, а если её нет — из первой строки сообщения:
+    # Zabbix часто кладёт «✅ Решено …» прямо в message.
+    raw_title = alert.get("subject") or ""
+    if not raw_title:
+        raw_title = (alert.get("final_message") or "").splitlines()[0] if alert.get("final_message") else ""
+
+    subject = _strip_status_marks(raw_title)
+    if not subject:
+        subject = "Инцидент"
+
     icon = get_channel_icon(channel) if channel else ""
 
     lines = [f"{icon} ✅ <b>Восстановлено:</b> {safe_text(subject)}".strip()]
@@ -1844,6 +2407,27 @@ async def api_channel_item(request: web.Request) -> web.Response:
         if not ok:
             return web.json_response({"error": f"имя '{new_name}' уже занято"}, status=409)
 
+        # Вид вывода батча: пустое значение — наследовать глобальный
+        if "batch_mode" in payload:
+            raw_batch = str(payload.get("batch_mode") or "").strip().lower()
+            if raw_batch and raw_batch not in BATCH_MODES:
+                return web.json_response(
+                    {
+                        "error": f"недопустимый вид вывода: {raw_batch}",
+                        "allowed": list(BATCH_MODES),
+                    },
+                    status=400,
+                )
+            await state_manager.set_channel_batch_mode(
+                new_name or name, raw_batch or None
+            )
+
+        # Якоря канала: пустое значение — наследовать глобальные
+        if "incident_anchors" in payload:
+            await state_manager.set_channel_incident_anchors(
+                new_name or name, payload.get("incident_anchors")
+            )
+
         # Режим инцидентов для канала: пустое значение — наследовать глобальный
         if "incident_mode" in payload:
             raw_mode = str(payload.get("incident_mode") or "").strip().lower()
@@ -1859,8 +2443,20 @@ async def api_channel_item(request: web.Request) -> web.Response:
                 new_name or name, raw_mode or None
             )
 
+            # Режим с удалением для ОТДЕЛЬНОГО канала тоже включает общий
+            # выключатель удаления. Иначе бот молча оставлял сообщения:
+            # «удаление выключено в настройках — сообщения оставлены».
+            if raw_mode in ("delete", "both"):
+                state_manager.settings["delete_messages_enabled"] = True
+
         await state_manager.save()
-        return web.json_response({"status": "ok", "name": new_name or name})
+        return web.json_response({
+            "status": "ok",
+            "name": new_name or name,
+            "delete_enabled": bool(
+                state_manager.settings.get("delete_messages_enabled")
+            ),
+        })
 
     if request.method == "DELETE":
         if await state_manager.remove_channel(name):
@@ -1901,9 +2497,76 @@ async def api_admin_delete(request: web.Request) -> web.Response:
     return web.json_response({"error": "не найден"}, status=404)
 
 
+async def api_env(request: web.Request) -> web.Response:
+    """
+    Редактор файла .env из панели.
+
+        GET  /api/env — переменные по разделам (секреты маскируются)
+        POST /api/env — сохранить изменения {"updates": {"КЛЮЧ": "значение"}}
+    """
+    # Путь к .env: ENV_FILE из окружения, иначе рядом с ботом.
+    # Читаем os.environ напрямую — cfg() ходит в config.py, где этого
+    # параметра нет, и тестовое переопределение бы не сработало.
+    env_path = os.getenv("ENV_FILE", ".env")
+
+    if request.method == "GET":
+        document = read_env(env_path)
+        return web.json_response({
+            "path": str(document.path),
+            "exists": document.path.exists(),
+            "total": len(document.entries),
+            "sections": describe_env(document),
+        })
+
+    if request.method == "POST":
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "некорректный JSON"}, status=400)
+
+        updates = payload.get("updates")
+        if not isinstance(updates, dict) or not updates:
+            return web.json_response(
+                {"error": "нужен объект updates с парами ключ-значение"},
+                status=400,
+            )
+
+        # Значения приводим к строкам: в .env всё текстовое
+        normalized = {str(k): str(v) for k, v in updates.items()}
+
+        # Не даём записать пустое имя и мусор в ключах
+        for key in normalized:
+            if not key or not key.replace("_", "").replace("-", "").isalnum():
+                return web.json_response(
+                    {"error": f"недопустимое имя переменной: {key!r}"}, status=400
+                )
+
+        document = read_env(env_path)
+        result = write_env(document, normalized)
+        if not result.get("ok"):
+            return web.json_response(
+                {"error": result.get("error", "не удалось сохранить")}, status=500
+            )
+
+        return web.json_response({
+            "status": "ok",
+            "changed": result.get("changed", []),
+            "appended": result.get("appended", []),
+            "backup": result.get("backup"),
+            "note": result.get("note"),
+        })
+
+    return web.json_response({"error": "method not allowed"}, status=405)
+
+
 async def api_settings(request: web.Request) -> web.Response:
     if request.method == "GET":
-        return web.json_response({"settings": state_manager.settings})
+        data = dict(state_manager.settings)
+        # Текущее состояние отладки: оно задаётся переменной окружения,
+        # поэтому показываем отдельно от настроек состояния
+        data["debug_mode"] = DEBUG_MODE
+        data["debug_max_bytes_mb"] = DEBUG_MAX_BYTES_MB
+        return web.json_response({"settings": data})
 
     payload = await request.json()
     allowed = {
@@ -1919,6 +2582,43 @@ async def api_settings(request: web.Request) -> web.Response:
                 state_manager.settings[key] = caster(payload[key])
             except (TypeError, ValueError):
                 return web.json_response({"error": f"некорректное значение {key}"}, status=400)
+
+    # Отладочный режим: храним в состоянии, применяется при перезапуске,
+    # потому что уровень логирования задаётся при старте.
+    if "debug_mode" in payload:
+        raw_debug = payload.get("debug_mode")
+        enabled = str(raw_debug).lower() in ("1", "true", "yes", "on")
+        state_manager.settings["debug_mode_pending"] = enabled
+        logger.warning(
+            "🔧 Отладочный режим "
+            + ("включён" if enabled else "выключен")
+            + " — применится после перезапуска"
+        )
+
+    # Вид вывода батча глобально
+    if "batch_mode" in payload:
+        raw_batch = str(payload.get("batch_mode") or "").strip().lower()
+        if raw_batch not in BATCH_MODES:
+            return web.json_response(
+                {
+                    "error": f"недопустимый вид вывода: {raw_batch}",
+                    "allowed": list(BATCH_MODES),
+                },
+                status=400,
+            )
+        state_manager.settings["batch_mode"] = raw_batch
+
+    # Якоря инцидентов — строка с префиксами через запятую
+    if "incident_anchors" in payload:
+        from tcbot.state import parse_anchors as _parse_anchors
+
+        raw_anchors = str(payload.get("incident_anchors") or "").strip()
+        parsed = _parse_anchors(raw_anchors)
+        if raw_anchors and not parsed:
+            return web.json_response(
+                {"error": "не удалось разобрать якоря"}, status=400
+            )
+        state_manager.settings["incident_anchors"] = ", ".join(parsed)
 
     # Режим реакции на восстановление проверяем отдельно: строковое значение
     if "incident_mode" in payload:
@@ -2620,6 +3320,10 @@ async def build_web_app() -> web.Application:
     app.router.add_post("/zabbix-webhook", handle_webhook)
     app.router.add_post("/api/webhook", handle_webhook)
 
+    # Приём батчей Prometheus: отдельная ручка, старые не меняются
+    app.router.add_post("/v2/webhook", handle_webhook_v2)
+    app.router.add_post("/api/v2/webhook", handle_webhook_v2)
+
     app.router.add_get("/health", handle_health)
     app.router.add_get("/live", handle_health)
     app.router.add_get("/ready", handle_ready)
@@ -2648,6 +3352,7 @@ async def build_web_app() -> web.Application:
     app.router.add_route("*", "/api/admins", api_admins)
     app.router.add_delete("/api/admins/{user_id}", api_admin_delete)
     app.router.add_route("*", "/api/settings", api_settings)
+    app.router.add_route("*", "/api/env", api_env)
     app.router.add_post("/api/send", api_send)
     app.router.add_post("/api/reconnect", api_reconnect)
     app.router.add_route("*", "/api/outbox", api_outbox)
@@ -2884,6 +3589,21 @@ async def main() -> None:
     token_manager = TokenManager(TOKEN_CONFIG)
     state_manager = StateManager(cfg("STATE_FILE", "bot_state.json"), version=VERSION)
     state_manager._start_auto_save()
+
+    # Отложенный переключатель DEBUG из панели: применяем при старте
+    pending_debug = state_manager.settings.get("debug_mode_pending")
+    if pending_debug is not None:
+        global DEBUG_MODE
+        DEBUG_MODE = bool(pending_debug)
+        logger.setLevel(logging.DEBUG if DEBUG_MODE else logging.INFO)
+        for handler in logging.getLogger().handlers:
+            if isinstance(handler, logging.FileHandler):
+                handler.setLevel(logging.DEBUG)
+        logger.warning(
+            "🔧 Отладочный режим "
+            + ("ВКЛЮЧЁН" if DEBUG_MODE else "выключен")
+            + " (из настроек панели)"
+        )
     outbox = Outbox(
         file_path=OUTBOX_FILE,
         max_size=OUTBOX_MAX_SIZE,

@@ -1,0 +1,97 @@
+{
+  "receiver": "webhook",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "DiskFull",
+        "dc": "eu-west-1",
+        "instance": "srv-01",
+        "job": "node",
+        "severity": "critical"
+      },
+      "annotations": {
+        "summary": "Диск заполнен на 95%",
+        "description": "Свободно 2 ГБ"
+      },
+      "startsAt": "2026-11-19T10:00:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "fingerprint": "aaa111"
+    },
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "HighCPU",
+        "dc": "eu-west-1",
+        "instance": "srv-02",
+        "job": "node",
+        "severity": "warning"
+      },
+      "annotations": {
+        "summary": "CPU выше 90%"
+      },
+      "startsAt": "2026-11-19T10:01:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "fingerprint": "bbb222"
+    },
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "MemoryLow",
+        "dc": "eu-west-1",
+        "instance": "srv-03",
+        "job": "node",
+        "severity": "average"
+      },
+      "annotations": {
+        "summary": "Мало свободной памяти"
+      },
+      "startsAt": "2026-11-19T10:02:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "fingerprint": "ccc333"
+    },
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "ServiceDown",
+        "dc": "eu-west-1",
+        "instance": "srv-04",
+        "job": "app",
+        "severity": "high"
+      },
+      "annotations": {
+        "summary": "Служба не отвечает"
+      },
+      "startsAt": "2026-11-19T10:03:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "fingerprint": "ddd444"
+    },
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "BackupFailed",
+        "dc": "eu-west-1",
+        "instance": "srv-05",
+        "job": "cron",
+        "severity": "warning"
+      },
+      "annotations": {
+        "summary": "Бэкап восстановлен"
+      },
+      "startsAt": "2026-11-19T09:00:00Z",
+      "endsAt": "2026-11-19T10:05:00Z",
+      "fingerprint": "eee555"
+    }
+  ],
+  "groupLabels": {
+    "job": "node"
+  },
+  "commonLabels": {
+    "dc": "eu-west-1"
+  },
+  "commonAnnotations": {},
+  "externalURL": "http://vmalert:8880",
+  "version": "4",
+  "groupKey": "{job=\"node\"}"
+}

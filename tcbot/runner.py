@@ -34,6 +34,23 @@ logger = logging.getLogger("bot")
 error_log = logging.getLogger("error")
 
 
+def _is_auth_error(text: str) -> bool:
+    """
+    Похоже ли сообщение об ошибке на отказ авторизации.
+
+    Значащие признаки: код 201 (TrueConf «Invalid credentials»), явный
+    «invalid credentials», «unauthorized», «token». Остальные сбои связи
+    (таймауты, 503) токен не трогают — он тут ни при чём.
+    """
+    lowered = str(text or "").lower()
+    # «авториз» покрывает и «авторизация», и «авторизоваться»
+    markers = (
+        "invalid credentials", "unauthorized", "invalid token",
+        "token expired", "авториз", "[201]",
+    )
+    return any(marker in lowered for marker in markers)
+
+
 class RestartSignal(Exception):
     """Внутренний сигнал: соединение требует пересоздания."""
 
@@ -352,6 +369,17 @@ class BotRunner:
                 self._last_error = str(signal)
                 error_log.error(f"♻️ Перезапуск соединения: {signal}")
                 self._set_state("connecting")
+
+                # Ошибка авторизации — повод получить НОВЫЙ токен сразу.
+                # Кэш считает токен валидным по сроку годности, но сервер
+                # мог его отозвать (перезапуск, смена пароля, сбой). Ждать
+                # десять попыток бессмысленно: с тем же токеном успеха не
+                # будет, а уведомления всё это время копятся в очереди.
+                if _is_auth_error(str(signal)):
+                    logger.warning(
+                        "🔑 Ошибка авторизации — запрашиваю новый токен"
+                    )
+                    await self.token_manager.get_token(force_refresh=True)
             except (ssl.SSLError, ssl.CertificateError) as exc:
                 self.consecutive_failures += 1
                 reason = getattr(exc, "verify_message", None) or getattr(exc, "reason", None) or str(exc)

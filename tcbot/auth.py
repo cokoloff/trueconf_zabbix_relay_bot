@@ -50,8 +50,16 @@ PUBLIC_PATHS = {
 # Префиксы, доступные без авторизации (статика нужна на странице входа)
 PUBLIC_PREFIXES = ("/static/",)
 
-# Вебхуки авторизуются отдельно (сеть/токен), SSO к ним не применяется
-WEBHOOK_PATHS = {"/webhook", "/zabbix-webhook", "/api/webhook"}
+# Вебхуки авторизуются отдельно (сеть/токен), SSO к ним не применяется.
+# /v2/webhook — приём батчей Prometheus; без него отправитель получал бы
+# редирект на страницу входа вместо приёма уведомлений.
+WEBHOOK_PATHS = {
+    "/webhook",
+    "/zabbix-webhook",
+    "/api/webhook",
+    "/v2/webhook",
+    "/api/v2/webhook",
+}
 
 READ_ONLY_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -120,7 +128,7 @@ LOGIN_PAGE_TEMPLATE = """<!DOCTYPE html>
     <p class="login-hint">{note}</p>
   </div>
 </div>
-
+{api_help}
 <div class="copy-toast" id="toast"></div>
 <script>
 (function () {{
@@ -144,6 +152,270 @@ LOGIN_PAGE_TEMPLATE = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+# Памятка по API для страницы входа.
+# Отдельная константа, а не часть LOGIN_PAGE_TEMPLATE: внутри много
+# фигурных скобок из JavaScript, и .format() на таком тексте падает.
+# Подставляется после форматирования шаблона.
+API_HELP_BLOCK = r"""
+<div class="login-wrap" style="padding-top:0;">
+  <div class="card" id="api-help" style="max-width:960px; width:100%; margin-top:16px;">
+    <h2>
+      <span>Отправка уведомлений</span>
+      <span class="h2-right">
+        <button type="button" class="secondary small" id="api-help-toggle">Свернуть</button>
+      </span>
+    </h2>
+
+    <p class="dim fs-12" style="margin:0 0 14px;">
+      Бот принимает уведомления по HTTP и пересылает их в чаты TrueConf.
+      Авторизация в панели для этого не нужна — достаточно POST-запроса.
+    </p>
+
+    <div id="api-help-body">
+      <div class="tabs-row" id="api-tabs" style="margin-bottom:12px;">
+        <button type="button" class="tab-btn active" data-tab="simple">Простой запрос</button>
+        <button type="button" class="tab-btn" data-tab="prometheus">Prometheus / vmalert</button>
+        <button type="button" class="tab-btn" data-tab="generator">Генератор</button>
+      </div>
+
+      <div class="api-tab" data-tab-panel="simple">
+        <h3 style="font-size:13px; margin:0 0 8px;">POST /webhook</h3>
+        <p class="dim fs-12" style="margin:0 0 10px;">
+          Одиночное уведомление: тело содержит <code>message</code>,
+          тему можно передать в <code>subject</code>.
+        </p>
+        <pre id="api-simple-example"></pre>
+      </div>
+
+      <div class="api-tab" data-tab-panel="prometheus" style="display:none;">
+        <h3 style="font-size:13px; margin:0 0 8px;">POST /v2/webhook</h3>
+        <p class="dim fs-12" style="margin:0 0 10px;">
+          Батч алертов Alertmanager и vmalert. Каждый алерт обрабатывается
+          отдельно: свой статус, строгость и ключ инцидента.
+        </p>
+        <pre id="api-prom-example"></pre>
+      </div>
+
+      <div class="api-tab" data-tab-panel="generator" style="display:none;">
+        <h3 style="font-size:13px; margin:0 0 8px;">Собрать команду</h3>
+
+        <div class="row">
+          <span class="label">Версия API</span>
+          <select id="gen-api">
+            <option value="v1">/webhook — одиночное уведомление</option>
+            <option value="v2" selected>/v2/webhook — батч Prometheus</option>
+          </select>
+        </div>
+
+        <div class="row">
+          <span class="label">Канал</span>
+          <input type="text" id="gen-channel" value="default" placeholder="default" autocomplete="off">
+        </div>
+        <p class="dim fs-11" style="margin:-4px 0 10px;">
+          Каналы настраиваются в панели. Для проверок используйте <code>default</code>.
+        </p>
+
+        <div class="row">
+          <span class="label">Заголовок</span>
+          <input type="text" id="gen-subject" value="❌ Проблема srv-01" autocomplete="off">
+        </div>
+
+        <div class="row">
+          <span class="label">Текст</span>
+          <input type="text" id="gen-message" value="Диск заполнен на 95%" autocomplete="off">
+        </div>
+
+        <div class="row" id="gen-status-row">
+          <span class="label">Статус</span>
+          <select id="gen-status">
+            <option value="PROBLEM" selected>PROBLEM — проблема</option>
+            <option value="RESOLVED">RESOLVED — решение</option>
+          </select>
+        </div>
+
+        <div class="actions" style="margin-top:12px;">
+          <button type="button" id="gen-run">Показать команду</button>
+        </div>
+
+        <pre id="gen-output" style="margin-top:12px;"></pre>
+      </div>
+
+      <div style="margin-top:16px;">
+        <h3 style="font-size:13px; margin:0 0 8px;">Коротко</h3>
+        <ul class="dim fs-12" style="margin:0; padding-left:18px; line-height:1.7;">
+          <li><code>200</code> — принято. В режиме «ничего» уведомление пересылается как есть.</li>
+          <li><code>400</code> — нет поля <code>message</code> или отсутствует массив <code>alerts</code>.</li>
+          <li><code>404</code> — указан несуществующий канал.</li>
+          <li>Статус определяется по тексту: <code>❌ Проблема</code> / <code>✅ Решено</code>, либо полем <code>status</code>.</li>
+          <li>Готовность бота: <code>GET /ready</code> — 200, когда связь с TrueConf есть.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<script>
+(function () {
+  var ORIGIN = window.location.origin;
+
+  var helpBody = document.getElementById('api-help-body');
+  var helpToggle = document.getElementById('api-help-toggle');
+  if (helpToggle && helpBody) {
+    helpToggle.addEventListener('click', function () {
+      var hidden = helpBody.style.display === 'none';
+      helpBody.style.display = hidden ? '' : 'none';
+      helpToggle.textContent = hidden ? 'Свернуть' : 'Показать';
+    });
+  }
+
+  var tabs = document.querySelectorAll('#api-tabs .tab-btn');
+  var panels = document.querySelectorAll('.api-tab');
+  for (var i = 0; i < tabs.length; i++) {
+    (function (btn) {
+      btn.addEventListener('click', function () {
+        var name = btn.getAttribute('data-tab');
+        for (var j = 0; j < tabs.length; j++) {
+          tabs[j].classList.toggle('active', tabs[j] === btn);
+        }
+        for (var k = 0; k < panels.length; k++) {
+          panels[k].style.display =
+            (panels[k].getAttribute('data-tab-panel') === name) ? '' : 'none';
+        }
+      });
+    })(tabs[i]);
+  }
+
+  var simpleExample = [
+    'curl -X POST "' + ORIGIN + '/webhook?channel=default" \\',
+    '     -H "Content-Type: application/json" \\',
+    '     -d \'{"subject": "❌ Проблема srv-01", "message": "Диск заполнен на 95%"}\''
+  ].join('\n');
+
+  var promExample = [
+    'curl -X POST "' + ORIGIN + '/v2/webhook?channel=default" \\',
+    '     -H "Content-Type: application/json" \\',
+    '     -d \'{"status": "firing", "alerts": [' +
+      '{"status": "firing", "fingerprint": "abc123", ' +
+      '"labels": {"alertname": "DiskFull", "instance": "srv-01", "severity": "critical"}, ' +
+      '"annotations": {"summary": "Диск заполнен на 95%"}}]}\''
+  ].join('\n');
+
+  function setText(id, text) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = text;
+    el.style.cursor = 'pointer';
+    el.title = 'Нажмите, чтобы скопировать';
+    el.addEventListener('click', function () { copyToClipboard(text); });
+  }
+
+  setText('api-simple-example', simpleExample);
+  setText('api-prom-example', promExample);
+
+  function buildCommand() {
+    var apiEl = document.getElementById('gen-api');
+    var api = apiEl ? apiEl.value : 'v2';
+    var chanEl = document.getElementById('gen-channel');
+    var channel = ((chanEl ? chanEl.value : 'default') || 'default').trim() || 'default';
+    var subjEl = document.getElementById('gen-subject');
+    var subject = ((subjEl ? subjEl.value : '') || '').trim();
+    var msgEl = document.getElementById('gen-message');
+    var message = ((msgEl ? msgEl.value : '') || '').trim();
+    var stEl = document.getElementById('gen-status');
+    var status = stEl ? stEl.value : 'PROBLEM';
+
+    var url = ORIGIN + '/' + (api === 'v2' ? 'v2/webhook' : 'webhook') +
+              '?channel=' + encodeURIComponent(channel);
+
+    if (api === 'v2') {
+      var alertStatus = (status === 'RESOLVED') ? 'resolved' : 'firing';
+      var body = {
+        status: alertStatus,
+        alerts: [{
+          status: alertStatus,
+          labels: {
+            alertname: subject.replace(/^[^\wА-Яа-я]+/, '') || 'Alert',
+            instance: 'srv-01',
+            severity: 'warning'
+          },
+          annotations: { summary: message || 'Описание алерта' },
+          fingerprint: 'test-' + Date.now()
+        }],
+        groupKey: 'generated',
+        version: '4'
+      };
+      return 'curl -X POST "' + url + '" \\\n' +
+             '     -H "Content-Type: application/json" \\\n' +
+             "     -d '" + JSON.stringify(body, null, 2) + "'";
+    }
+
+    var payload = {};
+    if (subject) payload.subject = subject;
+    payload.message = message;
+    payload.status = status;
+
+    return 'curl -X POST "' + url + '" \\\n' +
+           '     -H "Content-Type: application/json" \\\n' +
+           "     -d '" + JSON.stringify(payload) + "'";
+  }
+
+  var runBtn = document.getElementById('gen-run');
+  if (runBtn) {
+    runBtn.addEventListener('click', function () {
+      var cmd = buildCommand();
+      setText('gen-output', cmd);
+      copyToClipboard(cmd);
+    });
+  }
+
+  var apiSelect = document.getElementById('gen-api');
+  if (apiSelect) {
+    var syncRows = function () {
+      var row = document.getElementById('gen-status-row');
+      if (row) row.style.display = (apiSelect.value === 'v2') ? 'none' : '';
+    };
+    apiSelect.addEventListener('change', syncRows);
+    syncRows();
+  }
+
+  function copyToClipboard(text) {
+    var done = function () { showToast('Скопировано'); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        fallbackCopy(text, done);
+      });
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, done) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  var toastTimer = null;
+  function showToast(message) {
+    var el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = message;
+    el.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 1800);
+  }
+})();
+</script>
+"""
+
 
 
 class AuthManager:
@@ -360,6 +632,10 @@ class AuthManager:
             username=username,
             note=note,
             next_url=next_url,
+            # Памятка по API подставляется готовой строкой: в ней есть
+            # фигурные скобки из JavaScript, и прямо в шаблоне .format()
+            # на них бы упал.
+            api_help=API_HELP_BLOCK,
         )
         if not self.local_enabled:
             html = html.replace('<form class="login-form"', '<form class="login-form hidden"')

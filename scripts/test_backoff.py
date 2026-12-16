@@ -14,6 +14,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from tcbot.runner import _is_auth_error  # noqa: E402
+
 FAILED = []
 
 
@@ -99,6 +101,25 @@ def main() -> int:
     while backoff.outage < quiet_after:
         backoff.next_pause()
     check(backoff.outage >= quiet_after, "к моменту тишины простой превысил 10 минут")
+
+    # Ошибка авторизации: по ней токен обновляется сразу
+    auth_cases = [
+        ("connect-task завершилась: [201] Invalid credentials", True),
+        ("Invalid credentials", True),
+        ("unauthorized", True),
+        ("token expired", True),
+        ("Ошибка авторизации", True),
+        ("не удалось авторизоваться за отведённое время", True),
+        ("Failed to connect to wss://host:443 after 5 attempts", False),
+        ("HTTP 503 Service Unavailable", False),
+        ("TimeoutError: ", False),
+        ("heartbeat: TimeoutError", False),
+        ("сервер недоступен", False),
+    ]
+    print("\n6) Распознавание ошибки авторизации")
+    for text, expected in auth_cases:
+        got = _is_auth_error(text)
+        check(got == expected, f"ошибка авторизации: {text[:38]}", f"{got} != {expected}")
 
     print()
     if FAILED:

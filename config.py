@@ -137,6 +137,17 @@ LOG_DIR = os.getenv("LOG_DIR", "logs")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 WEBSOCKET_DEBUG = os.getenv("WEBSOCKET_DEBUG", "False").lower() == "true"
 
+# Режим подробного журнала. Включается флагом DEBUG_MODE или LOG_LEVEL=DEBUG.
+# Пишет то, что обычно не нужно: разбор вебхуков, ключи инцидентов,
+# решения по режимам, содержимое ответов SDK.
+DEBUG_MODE = (
+    os.getenv("DEBUG_MODE", "false").lower() in ("1", "true", "yes", "on")
+    or LOG_LEVEL.strip().upper() == "DEBUG"
+)
+
+# Ограничение размера лога в режиме DEBUG (МБ), чтобы не забить диск
+DEBUG_MAX_BYTES_MB = int(os.getenv("DEBUG_MAX_BYTES_MB", "50"))
+
 # ============================================================================
 # СВЯЗЬ С СЕРВЕРОМ: HEARTBEAT, WATCHDOG, ПЕРЕПОДКЛЮЧЕНИЕ
 # ============================================================================

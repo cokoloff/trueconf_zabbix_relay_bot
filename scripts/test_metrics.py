@@ -739,6 +739,23 @@ async def main() -> int:
               "строгости нет на главной")
         check("chart-queue" in html, "очередь есть на главной")
 
+        # Все функции отрисовки, которые вызываются, должны быть определены.
+        # Иначе блок просто ничего не покажет — именно так «пропали»
+        # статусы и строгость при переписывании загрузчика графиков.
+        import re as _re
+
+        from tcbot.appjs import APP_JS as _js
+
+        called = set(_re.findall(r"(render[A-Za-z]+)\(", _js))
+        defined = set(_re.findall(r"function (render[A-Za-z]+)", _js))
+        undefined = sorted(name for name in called - defined if name.startswith("render"))
+        check(not undefined,
+              "все вызываемые render-функции определены", str(undefined))
+
+        for func_name in ("renderStatusBars", "renderSeverityBars"):
+            check(f"function {func_name}" in _js,
+                  f"{func_name} определена")
+
         resp = await client.get("/channel-stats")
         stats_html = await resp.text()
         check(resp.status == 200, "страница статистики отдаётся")

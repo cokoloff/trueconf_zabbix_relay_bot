@@ -498,6 +498,19 @@ APP_JS = r"""
         $('set-incident-mode').value = s.incident_mode || 'notify';
         updateIncidentModeHint();
       }
+      if ($('set-incident-anchors')) {
+        $('set-incident-anchors').value = s.incident_anchors || '';
+      }
+      if ($('set-batch-mode')) {
+        $('set-batch-mode').value = s.batch_mode || 'summary';
+      }
+      if ($('set-debug')) {
+        // Показываем текущее действующее значение, а если есть
+        // отложенное изменение — его
+        var pending = s.debug_mode_pending;
+        var current = (pending != null) ? pending : !!s.debug_mode;
+        $('set-debug').value = String(!!current);
+      }
       if ($('set-delete')) $('set-delete').value = String(!!s.delete_messages_enabled);
       if ($('set-delete-hours')) $('set-delete-hours').value = s.error_delete_threshold_hours;
       if ($('set-retention')) $('set-retention').value = s.error_history_retention_days;
@@ -610,6 +623,12 @@ APP_JS = r"""
     if ($('edit-incident-mode')) {
       $('edit-incident-mode').value = info.incident_mode || '';
     }
+    if ($('edit-incident-anchors')) {
+      $('edit-incident-anchors').value = info.incident_anchors || '';
+    }
+    if ($('edit-batch-mode')) {
+      $('edit-batch-mode').value = info.batch_mode || '';
+    }
     $('ch-edit-form').classList.remove('hidden');
     $('ch-add-form').classList.add('hidden');
     $('edit-name').focus();
@@ -690,6 +709,8 @@ APP_JS = r"""
       if (newName !== editingChannel) payload.new_name = newName;
       // Пустая строка = наследовать глобальный режим
       payload.incident_mode = ($('edit-incident-mode') || {}).value || '';
+      payload.incident_anchors = (($('edit-incident-anchors') || {}).value || '').trim();
+      payload.batch_mode = ($('edit-batch-mode') || {}).value || '';
 
       api('/api/channels/' + encodeURIComponent(editingChannel), {
         method: 'PUT',
@@ -1006,7 +1027,179 @@ APP_JS = r"""
         ctx.textBaseline = 'top';
         ctx.fillText(label, x + barW / 2, baseY);
       }
+
+      // Запоминаем геометрию для всплывающей подсказки
+      item._x0 = x;
+      item._x1 = x + barW;
+      item._y0 = y;
+      item._y1 = padTop + plotH;
     });
+
+    // Геометрия нужна подсказке — сохраняем на канвасе
+    canvas._bars = data;
+    canvas._barsW = w;
+    canvas._barsH = h;
+  }
+
+  /* Подсказка для столбчатой диаграммы: значения по каналу */
+  function barsTipHtml(item) {
+    var problem = item.problem || 0;
+    var resolved = item.resolved || 0;
+    var total = item.count || 0;
+
+    var html = '<div class="tl-tip-head"><strong>' + escapeHtml(item.name) +
+      '</strong><br>всего <strong>' + total + '</strong> ' +
+      (total === 1 ? 'сообщение' : 'сообщений') + '</div>';
+
+    var colorP = cssVar('--err', '#c62828');
+    var colorR = cssVar('--ok', '#2e7d32');
+
+    html += '<div class="tl-tip-list">';
+    if (problem || resolved) {
+      var shareP = total ? Math.round((problem / (problem + resolved)) * 100) : 0;
+      var shareR = 100 - shareP;
+      html += '<div class="tl-tip-row">' +
+        '<i class="tl-tip-dot" style="background:' + colorP + '"></i>' +
+        '<span class="tl-tip-name">проблемы</span>' +
+        '<span class="tl-tip-count">' + problem + ' (' + shareP + '%)</span></div>';
+      html += '<div class="tl-tip-row">' +
+        '<i class="tl-tip-dot" style="background:' + colorR + '"></i>' +
+        '<span class="tl-tip-name">решения</span>' +
+        '<span class="tl-tip-count">' + resolved + ' (' + shareR + '%)</span></div>';
+    } else {
+      html += '<div class="tl-tip-row"><span class="tl-tip-name" ' +
+        'style="opacity:.6">разбивка недоступна</span></div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  var barsTip = null;
+
+  function barsShowTip(event) {
+    var canvas = event.currentTarget;
+    var bars = canvas._bars || [];
+    if (!bars.length) return;
+
+    var rect = canvas.getBoundingClientRect();
+    var mx = event.clientX - rect.left;
+    var my = event.clientY - rect.top;
+
+    var hit = null;
+    bars.forEach(function (item) {
+      if (item._x0 == null) return;
+      // Зона попадания шире столбика — так проще навести
+      if (mx >= item._x0 - 3 && mx <= item._x1 + 3 &&
+          my >= item._y0 - 10 && my <= item._y1 + 8) {
+        hit = item;
+      }
+    });
+
+    if (!hit) { barsHideTip(); return; }
+
+    if (!barsTip) {
+      barsTip = document.createElement('div');
+      barsTip.className = 'tl-tip';
+      document.body.appendChild(barsTip);
+    }
+    barsTip.innerHTML = barsTipHtml(hit);
+    barsTip.style.display = 'block';
+
+    var tw = barsTip.offsetWidth, th = barsTip.offsetHeight;
+    var left = Math.max(8, Math.min(event.clientX - tw / 2, window.innerWidth - tw - 8));
+    var top = rect.top + hit._y0 - th - 10;
+    if (top < 8) top = rect.top + hit._y1 + 10;
+    barsTip.style.left = left + 'px';
+    barsTip.style.top = top + 'px';
+    canvas.style.cursor = 'pointer';
+  }
+
+  function barsHideTip() {
+    if (barsTip) barsTip.style.display = 'none';
+  }
+
+  /* Цвета строгости Zabbix: от тяжёлого к лёгкому */
+  var SEVERITY_COLORS = {
+    'Disaster': '#b71c1c',
+    'High': '#e64a19',
+    'Average': '#f9a825',
+    'Warning': '#fbc02d',
+    'Information': '#1e88e5',
+    'Not classified': '#78909c'
+  };
+
+  /* Горизонтальные полосы: статусы уведомлений */
+  function renderStatusBars(items, boxId, valueId) {
+    var box = $(boxId || 'status-bars');
+    if (!box) return;
+
+    var data = (items || []).filter(function (i) { return i.count > 0; });
+    if (!data.length) {
+      box.innerHTML = '<div class="hbar-empty">пока нет данных</div>';
+      if ($(valueId || 'cv-statuses')) {
+        $(valueId || 'cv-statuses').textContent = '\u2014';
+      }
+      return;
+    }
+
+    var palette = {
+      PROBLEM: cssVar('--err', '#c62828'),
+      RESOLVED: cssVar('--ok', '#2e7d32'),
+      FIRING: cssVar('--err', '#c62828'),
+      ALERT: cssVar('--warn', '#b26a00'),
+      OK: cssVar('--ok', '#2e7d32')
+    };
+    var max = Math.max.apply(null, data.map(function (d) { return d.count; }));
+    var total = data.reduce(function (sum, d) { return sum + d.count; }, 0);
+
+    if ($(valueId || 'cv-statuses')) {
+      $(valueId || 'cv-statuses').textContent = total;
+    }
+
+    box.innerHTML = data.slice(0, 6).map(function (item) {
+      var width = max ? Math.round((item.count / max) * 100) : 0;
+      var color = palette[item.name] || cssVar('--aq-primary', '#1f4e8c');
+      return '<div class="hbar-row">' +
+        '<span class="hbar-name" title="' + escapeHtml(item.name) + '">' +
+          escapeHtml(item.name) + '</span>' +
+        '<span class="hbar-track"><span class="hbar-fill" style="width:' + width +
+          '%;background:' + color + '"></span></span>' +
+        '<span class="hbar-count">' + item.count + '</span>' +
+        '</div>';
+    }).join('');
+  }
+
+  /* Горизонтальные полосы: строгость Zabbix */
+  function renderSeverityBars(items, boxId, valueId) {
+    var box = $(boxId || 'severity-bars');
+    if (!box) return;
+
+    var data = (items || []).filter(function (i) { return i.count > 0; });
+    if (!data.length) {
+      box.innerHTML = '<div class="hbar-empty">нет данных о строгости</div>';
+      if ($(valueId || 'cv-severity')) {
+        $(valueId || 'cv-severity').textContent = '\u2014';
+      }
+      return;
+    }
+
+    var total = data.reduce(function (sum, d) { return sum + d.count; }, 0);
+    var max = Math.max.apply(null, data.map(function (d) { return d.count; }));
+    if ($(valueId || 'cv-severity')) {
+      $(valueId || 'cv-severity').textContent = total;
+    }
+
+    box.innerHTML = data.slice(0, 6).map(function (item) {
+      var width = max ? Math.round((item.count / max) * 100) : 0;
+      var color = SEVERITY_COLORS[item.name] || cssVar('--text-dim', '#8a96a3');
+      return '<div class="hbar-row">' +
+        '<span class="hbar-name" title="' + escapeHtml(item.name) + '">' +
+          escapeHtml(item.name) + '</span>' +
+        '<span class="hbar-track"><span class="hbar-fill" style="width:' + width +
+          '%;background:' + color + '"></span></span>' +
+        '<span class="hbar-count">' + item.count + '</span>' +
+        '</div>';
+    }).join('');
   }
 
   function loadCharts() {
@@ -1269,6 +1462,192 @@ APP_JS = r"""
 
   function awHideTip() {
     if (awTip) awTip.style.display = 'none';
+  }
+
+  // ---------------------------------------------------------------- редактор .env
+
+  var envSections = [];
+  var envOriginal = {};
+  var envValues = {};
+
+  function envInputId(key) {
+    return 'envf-' + key.replace(/[^A-Za-z0-9_]/g, '_');
+  }
+
+  function envFieldHtml(item) {
+    var id = envInputId(item.key);
+    var val = envValues[item.key] != null
+      ? envValues[item.key]
+      : (item.value || '');
+    var common = 'id="' + id + '" data-env-key="' + escapeHtml(item.key) + '"';
+
+    if (item.type === 'bool') {
+      var isTrue = String(val).toLowerCase() === 'true';
+      return '<select class="env-input" ' + common + '>' +
+        '<option value="true"' + (isTrue ? ' selected' : '') + '>true</option>' +
+        '<option value="false"' + (!isTrue ? ' selected' : '') + '>false</option>' +
+        '</select>';
+    }
+
+    if (item.type === 'select' && item.options) {
+      var opts = item.options.map(function (o) {
+        return '<option value="' + escapeHtml(o) + '"' +
+          (String(val) === String(o) ? ' selected' : '') + '>' +
+          escapeHtml(o) + '</option>';
+      }).join('');
+      return '<select class="env-input" ' + common + '>' + opts + '</select>';
+    }
+
+    if (item.type === 'secret') {
+      return '<input class="env-input mono" type="text" ' + common +
+        ' value="' + escapeHtml(val) + '" ' +
+        'placeholder="********" autocomplete="off">';
+    }
+
+    var inputType = item.type === 'number' ? 'number' : 'text';
+    return '<input class="env-input" type="' + inputType + '" ' + common +
+      ' value="' + escapeHtml(val) + '" autocomplete="off">';
+  }
+
+  function renderEnv() {
+    var box = $('env-sections');
+    if (!box) return;
+
+    var query = (($('env-search') || {}).value || '').trim().toLowerCase();
+    var total = 0;
+
+    var html = envSections.map(function (section) {
+      var items = section.items.filter(function (item) {
+        return !query || item.key.toLowerCase().indexOf(query) >= 0;
+      });
+      if (!items.length) return '';
+      total += items.length;
+
+      return '<div class="env-section">' +
+        '<div class="env-section-name">' + escapeHtml(section.name) +
+          ' <span class="dim fs-11">' + items.length + '</span></div>' +
+        items.map(function (item) {
+          var changed = envValues[item.key] != null &&
+            String(envValues[item.key]) !== String(item.value);
+          var desc = item.description
+            ? '<div class="env-desc">' + escapeHtml(item.description) + '</div>'
+            : '';
+          return '<div class="env-row' + (changed ? ' is-changed' : '') + '">' +
+            '<span class="env-key mono" title="' + escapeHtml(item.key) + '">' +
+              escapeHtml(item.key) + '</span>' +
+            '<span class="env-field">' + envFieldHtml(item) + desc + '</span>' +
+            '</div>';
+        }).join('') +
+        '</div>';
+    }).join('');
+
+    box.innerHTML = html || '<div class="empty-cell">ничего не найдено</div>';
+
+    if ($('env-count')) $('env-count').textContent = total;
+
+    // Слушаем изменения
+    box.querySelectorAll('.env-input').forEach(function (el) {
+      el.addEventListener('input', envOnChange);
+      el.addEventListener('change', envOnChange);
+    });
+  }
+
+  function envOnChange(event) {
+    var el = event.target;
+    var key = el.getAttribute('data-env-key');
+    if (!key) return;
+    envValues[key] = el.value;
+
+    var row = el.closest('.env-row');
+    if (row) {
+      var original = envOriginal[key];
+      row.classList.toggle('is-changed',
+        original != null && String(el.value) !== String(original));
+    }
+    envUpdateChangedInfo();
+  }
+
+  function envChangedKeys() {
+    var changed = [];
+    Object.keys(envValues).forEach(function (key) {
+      if (envOriginal[key] != null &&
+          String(envValues[key]) !== String(envOriginal[key])) {
+        changed.push(key);
+      }
+    });
+    return changed;
+  }
+
+  function envUpdateChangedInfo() {
+    var info = $('env-changed-info');
+    if (!info) return;
+    var changed = envChangedKeys();
+    info.textContent = changed.length
+      ? 'изменено: ' + changed.length
+      : '';
+    info.className = changed.length ? 'badge badge-warn' : 'dim fs-12';
+  }
+
+  function loadEnv() {
+    return api('/api/env').then(function (data) {
+      envSections = data.sections || [];
+      envOriginal = {};
+      envValues = {};
+      envSections.forEach(function (section) {
+        (section.items || []).forEach(function (item) {
+          envOriginal[item.key] = item.value;
+          envValues[item.key] = item.value;
+        });
+      });
+
+      if ($('env-path')) {
+        $('env-path').textContent = data.path || '.env';
+      }
+      renderEnv();
+      envUpdateChangedInfo();
+    }).catch(function (e) {
+      var box = $('env-sections');
+      if (box) {
+        box.innerHTML = '<div class="empty-cell">' + escapeHtml(e.message) +
+          '</div>';
+      }
+    });
+  }
+
+  function initEnvHandlers() {
+    on('env-refresh', 'click', function () {
+      loadEnv().then(function () { toast('Файл перечитан'); });
+    });
+
+    on('env-search', 'input', renderEnv);
+
+    on('env-save', 'click', function () {
+      var changed = envChangedKeys();
+      if (!changed.length) {
+        toast('Нет изменений для сохранения');
+        return;
+      }
+      if (!confirm('Сохранить изменения в .env?\n\n' +
+                   'Изменено переменных: ' + changed.length + '\n' +
+                   'Применится после перезапуска бота.')) {
+        return;
+      }
+
+      var updates = {};
+      changed.forEach(function (key) { updates[key] = envValues[key]; });
+
+      api('/api/env', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ updates: updates })
+      }).then(function (result) {
+        toast('Сохранено: ' + (result.changed || []).length +
+              '. Перезапустите бота');
+        return loadEnv();
+      }).catch(function (e) { toast(e.message, true); });
+    });
+
+    loadEnv();
   }
 
   // ---------------------------------------------------------------- резервные копии
@@ -1982,6 +2361,14 @@ APP_JS = r"""
   }
 
   function initChannelStatsHandlers() {
+    // Подсказка на графике «Отправлено по каналам»
+    var barsCanvas = $('chart-channels');
+    if (barsCanvas) {
+      barsCanvas.addEventListener('mousemove', barsShowTip);
+      barsCanvas.addEventListener('mouseleave', barsHideTip);
+      window.addEventListener('scroll', barsHideTip, true);
+    }
+
     on('tl-bucket', 'change', function () {
       tlBucket = $('tl-bucket').value || 'auto';
       loadTimeline();
@@ -2189,6 +2576,9 @@ APP_JS = r"""
         method: 'POST',
         body: JSON.stringify({
           incident_mode: ($('set-incident-mode') || {}).value || 'notify',
+          incident_anchors: (($('set-incident-anchors') || {}).value || '').trim(),
+          debug_mode: (($('set-debug') || {}).value || 'false') === 'true',
+          batch_mode: ($('set-batch-mode') || {}).value || 'summary',
           delete_messages_enabled: $('set-delete').value === 'true',
           error_delete_threshold_hours: Number($('set-delete-hours').value),
           error_history_retention_days: Number($('set-retention').value),
@@ -2388,6 +2778,7 @@ APP_JS = r"""
     if (page === 'outbox') return { outbox: true };
     if (page === 'send') return { send: true };
     if (page === 'settings') return { settings: true };
+    if (page === 'env') return { env: true };
     if (page === 'admins') return { admins: true };
     if (page === 'local-admin') return { localAdmin: true };
     if (page === 'diagnostics') return { diagnostics: true };
@@ -2454,6 +2845,9 @@ APP_JS = r"""
         setInterval(loadOutbox, 5000);
       }
       if (tasks.send) initSendHandlers();
+      if (tasks.env) {
+        initEnvHandlers();
+      }
       if (tasks.settings) {
         initSettingsHandlers();
         loadSettings().catch(function () {});

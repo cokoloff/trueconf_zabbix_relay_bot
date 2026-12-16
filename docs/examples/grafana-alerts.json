@@ -1,0 +1,21 @@
+[
+  {
+    "status": "firing",
+    "labels": {
+      "alertname": "ESB PROXY",
+      "grafana_folder": "AQ Example/ESB bus",
+      "instance": "esb-node-01.example.com:9201",
+      "job": "esb_statsT2",
+      "service_name": "example_Incoming_PROXY",
+      "service_type": "proxy"
+    },
+    "annotations": {
+      "runbook_url": "https://grafana.example.com/d/cd636b10-812b-47cc-a1eb-66b779d7b30f/oko-2-layer?orgId=1&var-AS=ESB&var-HOSTS=All",
+      "silence_url": "https://grafana.example.com/alerting/silence/new?alertmanager=grafana&matcher=alertname%3DESB+PROXY&orgId=1"
+    },
+    "startsAt": "2026-12-16T11:30:00.256Z",
+    "endsAt": "0001-01-01T00:00:00Z",
+    "generatorURL": "https://grafana.example.com/alerting/grafana/c336752b-ec30-4ced-aedd-2442b37dcba9/view?orgId=1",
+    "fingerprint": "b77d941310f9d381"
+  }
+]

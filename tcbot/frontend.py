@@ -81,6 +81,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <div class="ua-group ua-group-static"><span class="ua-group-name">Настройки</span></div>
         <div class="ua-section">
           <a class="ua-item" href="/settings"><span class="ua-ico">⚙️</span>Параметры</a>
+          <a class="ua-item" href="/env"><span class="ua-ico">📝</span>Файл .env</a>
           <a class="ua-item" href="/admins"><span class="ua-ico">👑</span>Администраторы</a>
           <a class="ua-item" href="/local-admin"><span class="ua-ico">🔑</span>Локальный вход</a>
           <a class="ua-item" href="/diagnostics"><span class="ua-ico">🔬</span>Диагностика</a>

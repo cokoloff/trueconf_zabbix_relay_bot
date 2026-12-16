@@ -66,7 +66,7 @@ CHANNELS_CARD = r"""<div class="card" id="card-channels">
     </div>
     <div class="fb-field">
       <span class="fb-label">chat_id</span>
-      <input type="text" id="ch-id" placeholder="3f8a2b1c…">
+      <input type="text" id="ch-id" placeholder="1a2b3c4d…">
     </div>
     <div class="fb-field">
       <span class="fb-label">Название чата</span>
@@ -91,6 +91,19 @@ CHANNELS_CARD = r"""<div class="card" id="card-channels">
     <div class="fb-field fb-search">
       <span class="fb-label">Название чата</span>
       <input type="text" id="edit-chat-title" placeholder="необязательно">
+    </div>
+    <div class="fb-field">
+      <span class="fb-label">Вывод батча</span>
+      <select id="edit-batch-mode">
+        <option value="">— как в настройках</option>
+        <option value="summary">сводка</option>
+        <option value="each">поштучно</option>
+        <option value="both">сводка и поштучно</option>
+      </select>
+    </div>
+    <div class="fb-field fb-search">
+      <span class="fb-label">Якоря (пусто — глобальные)</span>
+      <input type="text" id="edit-incident-anchors" placeholder="проблема:,issue:">
     </div>
     <div class="fb-field">
       <span class="fb-label">При восстановлении</span>
@@ -247,6 +260,45 @@ SETTINGS_CARD = r"""<div class="card">
       </select>
     </div>
     <p class="dim fs-12" id="set-mode-hint" style="margin:-4px 0 12px;"></p>
+
+    <div class="row row-wide">
+      <span class="label">Вывод батча Prometheus</span>
+      <select id="set-batch-mode">
+        <option value="summary">сводка — один список алертов</option>
+        <option value="each">поштучно — сообщение на каждый алерт</option>
+        <option value="both">сводка и поштучно</option>
+      </select>
+    </div>
+    <p class="dim fs-12" style="margin:-4px 0 12px;">
+      Как показывать батч от Alertmanager и vmalert. Не связано с режимом
+      восстановления: удалять сообщения можно и при выводе сводкой.
+    </p>
+
+    <div class="row row-wide">
+      <span class="label">Якоря сопоставления</span>
+      <input id="set-incident-anchors" type="text"
+             placeholder="проблема:,problem:,issue:">
+    </div>
+    <p class="dim fs-12" style="margin:-4px 0 12px;">
+      Префиксы строк, по которым бот связывает проблему и её решение,
+      когда тексты начинаются по-разному. Через запятую.
+      Пример: «Проблема: Status of service…» и «Услуга восстановлена» —
+      общей будет строка <code>Проблема: …</code>.
+      Оставьте пустым, чтобы использовать якоря по умолчанию.
+    </p>
+
+    <div class="row row-wide">
+      <span class="label">Подробный журнал (DEBUG)</span>
+      <select id="set-debug">
+        <option value="false">выключен — только важное</option>
+        <option value="true">включён — разбор каждого вебхука</option>
+      </select>
+    </div>
+    <p class="dim fs-12" style="margin:-4px 0 12px;">
+      В режиме DEBUG в журнал пишутся ключи инцидентов, найденные якоря,
+      выбранные режимы и решения по удалению. Логи становятся заметно
+      подробнее и растут быстрее. Применяется после перезапуска.
+    </p>
 
     <div class="row"><span class="label">Разрешить удаление сообщений</span>
       <select id="set-delete"><option value="false">нет</option><option value="true">да</option></select></div>
@@ -508,6 +560,36 @@ BACKUPS_CARD = r"""<div class="card" id="card-backups">
   </p>
 </div>"""
 
+ENV_EDITOR_CARD = r"""<div class="card" id="card-env">
+  <h2>
+    <span>Файл .env <span class="badge badge-count" id="env-count">0</span></span>
+    <span class="h2-right">
+      <span class="dim fs-11" id="env-path"></span>
+      <button type="button" class="secondary small" id="env-refresh">Обновить</button>
+      <button type="button" class="small" id="env-save">Сохранить изменения</button>
+    </span>
+  </h2>
+
+  <p class="dim fs-12" style="margin:0 0 12px;">
+    Правки применяются <b>после перезапуска</b> бота. Перед записью рядом
+    создаётся резервная копия <code>.env.bak</code>.
+    Секретные значения показаны как <code>********</code> — оставьте как есть,
+    чтобы не менять.
+  </p>
+
+  <div class="filter-bar" style="margin-bottom:14px;">
+    <div class="fb-field fb-search">
+      <span class="fb-label">Поиск</span>
+      <input type="search" id="env-search" placeholder="имя переменной">
+    </div>
+    <div class="fb-actions">
+      <span class="dim fs-12" id="env-changed-info"></span>
+    </div>
+  </div>
+
+  <div id="env-sections"></div>
+</div>"""
+
 # ============================================================================
 # ОПИСАНИЕ СТРАНИЦ
 # ============================================================================
@@ -533,6 +615,13 @@ PAGES: Dict[str, Dict[str, Any]] = {
         "description": "Ручная отправка сообщения в канал — для проверки и служебных объявлений.",
         "content": SEND_CARD,
         "scripts": ["send"],
+    },
+    "env": {
+        "title": "Файл .env",
+        "icon": "📝",
+        "description": "Все переменные окружения: правка и сохранение прямо из панели.",
+        "content": ENV_EDITOR_CARD,
+        "scripts": ["env"],
     },
     "settings": {
         "title": "Параметры бота",
@@ -645,6 +734,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
         <div class="ua-group ua-group-static"><span class="ua-group-name">Настройки</span></div>
         <div class="ua-section">
           <a class="ua-item" href="/settings"><span class="ua-ico">⚙️</span>Параметры</a>
+          <a class="ua-item" href="/env"><span class="ua-ico">📝</span>Файл .env</a>
           <a class="ua-item" href="/admins"><span class="ua-ico">👑</span>Администраторы</a>
           <a class="ua-item" href="/local-admin"><span class="ua-ico">🔑</span>Локальный вход</a>
           <a class="ua-item" href="/diagnostics"><span class="ua-ico">🔬</span>Диагностика</a>

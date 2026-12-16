@@ -154,6 +154,64 @@ async def main() -> int:
         print("\n7) Выход")
         resp = await client.get("/auth/logout", allow_redirects=False)
         check(resp.status == 302, "logout редиректит", str(resp.status))
+
+        # Памятка по API для неавторизованных
+        print("\n8) Памятка по API на странице входа")
+        resp = await client.get("/login")
+        html = await resp.text()
+        check(resp.status == 200, "страница входа открывается")
+        check("Отправка уведомлений" in html, "блок памятки есть")
+        check("api-help-body" in html, "содержимое памятки есть")
+        for tab in ("simple", "prometheus", "generator"):
+            check(f'data-tab="{tab}"' in html, f"вкладка {tab}")
+        check("/webhook" in html, "пример старого API")
+        check("/v2/webhook" in html, "пример нового API")
+        check("gen-output" in html, "поле вывода генератора")
+        check("gen-channel" in html, "выбор канала")
+        check("gen-api" in html, "выбор версии API")
+        check("gen-run" in html, "кнопка генерации")
+        check("400" in html and "404" in html, "описаны коды ошибок")
+        # Главное: .format() не должен портить фигурные скобки в JS
+        check("copyToClipboard" in html, "скрипт генератора не испорчен")
+        check('action="/auth/local"' in html, "форма входа сохранена")
+        check("theme-toggle" in html, "переключатель темы сохранён")
+
+        print("\n9) Вебхуки доступны без входа")
+        # /v2/webhook появился позже и сначала не был в списке публичных
+        # путей: отправитель получал 302 на страницу входа вместо приёма.
+        from tcbot.auth import WEBHOOK_PATHS
+
+        for hook in ("/webhook", "/zabbix-webhook", "/api/webhook",
+                     "/v2/webhook", "/api/v2/webhook"):
+            check(hook in WEBHOOK_PATHS, f"{hook} в списке публичных")
+
+        # Проверяем живой запрос: без cookie приём должен работать
+        batch = {
+            "status": "firing", "version": "4", "groupKey": "t",
+            "alerts": [{
+                "status": "firing",
+                "labels": {"alertname": "AuthTest", "instance": "srv-x"},
+                "annotations": {"summary": "тест"},
+                "fingerprint": "auth-test-1",
+            }],
+        }
+        # Канал для проверки: вебхук ищет его по имени
+        await app.state_manager.add_channel("pb_sso", "chat-pb-sso",
+                                            created_by="test")
+        client.session.cookie_jar.clear()
+        resp = await client.post("/v2/webhook?channel=pb_sso", json=batch)
+        check(resp.status == 200, "/v2/webhook принимает без входа",
+              str(resp.status))
+        data = await resp.json()
+        check(data.get("alerts") == 1, "батч разобран", str(data.get("alerts")))
+
+        # Панель при этом закрыта
+        resp = await client.get("/api/channels", allow_redirects=False)
+        check(resp.status in (302, 401), "панель требует вход",
+              str(resp.status))
+        resp = await client.get("/", allow_redirects=False)
+        check(resp.status == 302, "главная редиректит на вход",
+              str(resp.status))
     finally:
         await client.close()
 
@@ -285,6 +343,61 @@ async def main() -> int:
         return 1
     print("✅ Проверки пройдены")
     return 0
+
+
+async def test_login_page_help(client) -> bool:
+    """
+    На странице входа есть памятка по API с примерами и генератором.
+
+    Неавторизованный пользователь должен видеть, как отправлять
+    уведомления — иначе приходится искать документацию.
+    """
+    print("\nПамятка по API на странице входа")
+
+    resp = await client.get("/login")
+    html = await resp.text()
+
+    ok = True
+
+    def check(cond: bool, title: str, detail: str = "") -> None:
+        nonlocal ok
+        print(("  ✅ " if cond else "  ❌ ") + title + ("" if cond else f" {detail}"))
+        if not cond:
+            ok = False
+
+    check(resp.status == 200, "страница входа открывается")
+
+    # Памятка отображается
+    check("Отправка уведомлений" in html, "блок памятки есть")
+    check("api-help-body" in html, "содержимое памятки есть")
+
+    # Вкладки
+    for tab in ("simple", "prometheus", "generator"):
+        check(f'data-tab="{tab}"' in html, f"вкладка {tab}")
+
+    # Примеры обеих версий API
+    check("/webhook" in html, "пример старого API")
+    check("/v2/webhook" in html, "пример нового API")
+
+    # Генератор
+    check("gen-output" in html, "поле вывода генератора")
+    check("gen-channel" in html, "выбор канала")
+    check("gen-api" in html, "выбор версии API")
+    check("gen-run" in html, "кнопка генерации")
+
+    # Коды ответов описаны
+    check("400" in html and "404" in html, "описаны коды ошибок")
+
+    # Фигурные скобки JS не сломаны .format()
+    check("function () {" in html or "function(){" in html,
+          "JavaScript не испорчен форматированием")
+    check("copyToClipboard" in html, "копирование в буфер работает")
+
+    # Форма входа при этом на месте
+    check('action="/auth/local"' in html, "форма входа сохранена")
+    check("theme-toggle" in html, "переключатель темы сохранён")
+
+    return ok
 
 
 if __name__ == "__main__":
